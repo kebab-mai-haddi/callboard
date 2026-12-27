@@ -43,6 +43,11 @@ a prompt typed after it should still hold.
   and for a Codex session that was not held the command says to release
   again. The sentence does not depend on whether the session is working:
   Codex reports no turn start, so Callboard cannot tell reliably.
+- **The grace for an announced prompt is unchanged** (review round 1). When the
+  developer's release also ends a delegate's announcement whose prompt was not
+  seen, the first prompt within 30 seconds is taken for the announced one, so
+  it does not hold even if the developer typed it. The guide and the design
+  say so, and the command says a message "can" hold, not "will".
 - **No time in the log, no cover.** The report's time stands, which holds.
 
 Rejected: a grace period after the release, as an announced prompt has. With

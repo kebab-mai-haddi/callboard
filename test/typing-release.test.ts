@@ -372,6 +372,22 @@ test('Codex: what the developer types after their release holds, in the same tur
   }
 });
 
+test('Codex: after the developer\'s release ends an announcement not yet used, the first prompt within 30 s is taken for the announced one', (t) => {
+  for (const [wait, held] of [[10 * S, 0], [31 * S, 1]] as const) {
+    const w = world(t, 'codex');
+    w.takes('What are you working on?');
+    w.advance(S);
+    announce(w);
+    assert.equal(w.cb('release', PID).status, 0);
+    w.advance(wait);
+    w.takes('Wait, stop.');
+    w.advance(MIN);
+    w.turnEnds();
+    tick(w.c);
+    assert.equal(typedItems(w).length, held, `${wait / S} s after the release`);
+  }
+});
+
 test('Codex: a delegate\'s release of its own hold does not cover what the developer typed into the running turn', (t) => {
   const w = world(t, 'codex');
   announce(w);
@@ -404,7 +420,7 @@ test('the developer\'s release of a session that is not held says what it covers
   for (const first of [true, false]) {
     const { out } = codex.cb('release', PID);
     assert.match(out, first ? /released; it was not held/ : /was already released at/);
-    assert.match(out, /A message Codex has not taken yet.*will hold it when the turn ends/);
+    assert.match(out, /A message Codex has not taken yet.*can hold it when the turn ends; check then/);
   }
   const claude = world(t, 'claude');
   const { out } = claude.cb('release', PID);
