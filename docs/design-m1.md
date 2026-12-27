@@ -2616,6 +2616,46 @@ logged once (`pr-watch-failed`), listed as `[pr-watch]`, and retried at
 twice the interval each time, up to 30 minutes. A merged PR is no longer
 polled; a closed one is polled every 10 minutes.
 
+A pass gives GitHub 3 seconds in all (`src/github.ts`). Each call it makes
+is a child of its own; one that has not answered by then goes on by itself,
+and a later pass takes its answer in. So slow replies delay the PR's news,
+never a delivery. A poll stored passes after it began keeps the time it
+began (`polled_at`), and one that Callboard's own push, edit, or merge
+overtook is dropped and read again. A scheduled run's PR is not merged while
+a newer read of it is unanswered.
+
+A push, a PR, or an edit is recorded by what it was for whenever its answer
+comes, and a task has one at a time. When the answer is lost (the process
+was killed, or `gh` failed after GitHub had the request), Callboard looks
+at GitHub before it records anything:
+
+- An open PR is Callboard's when it is newer than any found before the
+  create, on the converged commit, by the same `gh` account, with the
+  approved title and body. Then it is recorded, whatever its state. With any
+  other new PR, or none, `[publish]` asks, and only `callboard pr retry`
+  leads to another create.
+- An edit that is not on the PR is never sent again by itself. `callboard pr
+  retry` reads the PR and writes in one step, and only over the text found
+  before the first attempt. Text someone else wrote since stays, and
+  `[pr-body-edited]` offers both.
+- A push is made again (it is never forced); a briefing's comment is looked
+  for by its marker; after any merge, answered or not, nothing merges until
+  the PR has been read again.
+
+A call counts as ended only once every process it started has gone, so a
+`gh` that outlives its wrapper is never taken for a lost one. Callboard
+signals only a process it can show to be the call's own, by a variable in
+its environment. On a system without `/proc` it cannot, so it signals
+nothing: a write past its limit whose process group number is still in use
+holds the task's publishing, and `[publish]` asks the developer to look and
+say so with `callboard pr retry`. So does one past its limit whose session
+number belongs to a process with no environment to read: during an `exec`
+that lasts a moment, but a process started with none (`env -i`) stays so. A
+process shown to be the write's own holds it whatever the developer says.
+When a PR was
+recorded for the task (`callboard pr`) while Callboard's own open was under
+way, the recorded one stays, and `[publish]` names the one opened.
+
 - **Merged.** The author is told "PR #N merged as <sha>; your work is
   done: stop here" (`pr-merged:<n>`), and `[merged]` asks the developer
   to `callboard close <task>`. Callboard does not close by itself. Every
@@ -4152,8 +4192,11 @@ before it gives up with the command to stop the other process. Each pass records
 intervals (and at least 30 s), counted from the last pass or from the
 latest launch if that is later, while Callboard sessions run, `status`
 opens with a warning, attention lists `[watcher]` first, and the console's
-status bar shows it, each with the command that starts a watcher for this
-home.
+status bar shows it. The two locks say why: `watch.lock` names the watcher,
+and `tick.lock` whoever works now. With no watcher, the text gives the
+command that starts one for this home. With one whose pass is long, or
+that waits for another command, it says so, and what that process is doing,
+and suggests neither a second watcher nor a kill.
 
 **The tick lock is held per pass (2026-12-03).** The watcher used to take
 the tick lock once and keep it for its whole life, so every command that
@@ -4236,8 +4279,11 @@ tick lock, pid alone and no sidecar, for its whole life. A new `watch`
 waits 30 s for such a holder, as for any watcher (an older command's hold
 lets go in seconds), then refuses with the command to stop it.
 
-When the tick lock has been held for two minutes (a pass takes seconds)
-by a holder of this Callboard, or by an older Callboard's when its
+The holder writes each step it starts to `tick.progress` ("reading a pull
+request from GitHub", with the PR and task for the developer's full view
+only). When nothing has moved for two minutes (its step has not changed, or
+it reports none and has held the lock that long)
+in a holder of this Callboard, or by an older Callboard's when its
 passes are overdue too: none for two minutes and for three of the
 watcher's recorded intervals, as the watcher's health counts them (its
 watcher's hold is its whole life, and its passes run all the while, every
@@ -4249,7 +4295,8 @@ event; attention lists `[lock]` in place of `[watcher]`, first under
 "Something looks wrong", since the watcher may be running and waiting
 for it; `status` opens with it;
 `resources` shows it in place of its `Watcher` line; and the console's
-status bar shows it. Each says how to free it: `kill <pid>`.
+status bar shows it. Each says how to free it, `kill <pid>`, and when no
+watcher runs either.
 
 `submit`, `ask`, `done`, and the other agent signals take no lock: they
 write to the spool, and the next pass takes them in. They were never

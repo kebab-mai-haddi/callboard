@@ -18,15 +18,16 @@ import { exchangeRounds, isNotStarted, isTurn, unconvergedReviewerRounds, type P
 import { maxRoundsCommand, roundCapSource, type RoundCap } from './prefs.ts';
 import { notStartedLines, readyItem } from './queue.ts';
 import { type Round, readPosition } from './core/thread.ts';
-import { forceCommand, resourceItems, stuckAction, stuckHolder, stuckLine, viewOf, waitOf, watcherAction, watcherHealth, watcherLine } from './gate.ts';
+import { forceCommand, resourceItems, stuckAction, stuckHolder, stuckLine, viewOf, waitOf, watcherAdvice, watcherHealth, watcherLine } from './gate.ts';
 import { mergeCheck } from './scope.ts';
 import { checkedAgainst, decisionOf, docsStatusLines, isDocsTask, labelOf, openChecks, readersOf, trackedOf } from './docs.ts';
 import { short } from './core/docs.ts';
 import { type Background, type Procs, backgroundText, idleAfterMinutes, idleBackground, lazyProcs, waitingAfterMinutes } from './background.ts';
 import { blockingCheck, hitsOf } from './privacy.ts';
 import { placesSummary, redact } from './core/privacy.ts';
-import { ciJobs, prSummary } from './prwatch.ts';
-import { bodyDrift, publishProblem } from './publish.ts';
+import { unsureWrite } from './github.ts';
+import { ciJobs, parsePrUrl, prSummary } from './prwatch.ts';
+import { bodyDrift, openedBeside, publishProblem } from './publish.ts';
 import { diffSummary } from './core/document.ts';
 import { createHash } from 'node:crypto';
 import { describePrompt, stoppedAfterMinutes, unsignalledStop } from './speakers.ts';
@@ -182,8 +183,8 @@ export function statusText(c: Ctx, opts: { all?: boolean; client?: string; task?
   const v = viewOf(c.db, opts.client);
   const health = watcherHealth(c.db, v.client);
   const stuck = stuckHolder(c.db);
-  if (stuck) out.push(`! ${stuckLine(stuck)}\n  To ${stuckAction(stuck)}\n`);
-  else if (health.stale) out.push(`! ${watcherLine(health, v)}\n  To ${watcherAction(health)}\n`);
+  if (stuck) out.push(`! ${stuckLine(stuck, v.client === null)}\n  To ${stuckAction(stuck)}\n`);
+  else if (health.stale) out.push(`! ${watcherLine(health, v)}\n  ${watcherAdvice(health)}\n`);
   if (inis.length === 0) out.push('No initiatives tracked.');
   const laned = new Set<string>();
   const initiativeLines = (ini: InitiativeRow) => {
@@ -245,7 +246,9 @@ export function statusText(c: Ctx, opts: { all?: boolean; client?: string; task?
       // What the lead's check before merging can reuse: the recorded check of the head a merge would take.
       const open = pr && pr.state !== 'MERGED' && pr.state !== 'CLOSED' ? { number: pr.number, repo: pr.repo, head: pr.head_oid, base: pr.base_oid, baseRef: pr.base_ref, polledAt: pr.polled_at, ci: ciJobs(pr) } : null;
       const checked = snap.solo || pr?.state === 'MERGED' || pr?.state === 'CLOSED' ? null : mergeCheck(t.repo, t.branch, t.base, open);
-      if (checked) out.push(`    Check   ${checked}`);
+      // Its reads may be older than the poll interval while GitHub is slow.
+      const later = open && pr!.poll_started_at ? `; GitHub has not answered the newer read begun at ${pr!.poll_started_at} yet` : '';
+      if (checked) out.push(`    Check   ${checked}${later}`);
       const parked = parkLine(c, t, clock);
       if (parked) {
         out.push(`    Parked  ${parked}`);
@@ -681,8 +684,23 @@ function prItems(c: Ctx, t: TaskRow & { ini_name: string }, unscoped: boolean): 
       ...(unscoped ? { secret: `Names found: ${names.join(', ')}` } : {}),
     });
   }
+  const unsure = unsureWrite(c.db, t.id);
+  if (unsure) {
+    items.push({
+      ...base, key: `publish:${t.id}:G${unsure.r.id}`, kind: 'publish', at: unsure.r.started_at,
+      text: `Callboard cannot tell whether ${unsure.r.what}, begun ${ago(unsure.r.started_at)}, still runs ${unsure.where} ${unsure.number}, so it stops nothing and publishes nothing else for ${t.id} meanwhile.`,
+      action: `see whether it runs: ps -o pid,lstart,command -g ${unsure.number}; once it does not: callboard pr retry ${t.id}`,
+    });
+  }
   const failed = publishProblem(c.db, t);
-  if (failed) {
+  const beside = failed && openedBeside(failed);
+  if (failed && beside) {
+    const n = parsePrUrl(beside)!.number;
+    items.push({
+      ...base, key: `publish:${t.id}:P${failed.id}`, kind: 'publish', at: failed.at, text: `${failed.error}.`,
+      action: `close #${n} if it is not wanted: gh pr close ${beside}; or follow it instead: callboard pr --task ${t.id} --url ${beside}. To clear this: callboard pr retry ${t.id}`,
+    });
+  } else if (failed) {
     const what = failed.step === 'push'
       ? `push ${failed.commit_sha!.slice(0, 10)}, the converged commit, to ${t.branch} on origin`
       : failed.step === 'open' ? `open the PR for ${t.branch} with the body you approved in Q${failed.question_id}` : `set the body you approved in Q${failed.question_id} on the PR`;

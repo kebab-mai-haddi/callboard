@@ -190,7 +190,9 @@ text. Change it here, not in a harness-specific copy.
   too, and the estimates.
 - `src/ticklock.ts` holds the tick lock, which the watcher takes only
   while a pass runs, so `say`, `park`, `close`, and `tick` take it between
-  passes, and the watcher lock, which keeps one watcher at a time.
+  passes, and the watcher lock, which keeps one watcher at a time. Its
+  holder reports each step it starts (`progress`), which tells a slow holder
+  from a stuck one.
 - `src/resources.ts` reads memory from `/proc`; `src/gate.ts` holds the
   launch gate, the cleanup sweep, and the watcher's health.
 - `src/publish.ts` is what Callboard publishes once the developer approves
@@ -204,6 +206,16 @@ text. Change it here, not in a harness-specific copy.
   engine's post-convergence prompts depend on, and whether a repository
   keeps an engineering journal, which decides whether any prompt names
   one. `test/fake-gh.ts` stands in for `gh` in tests.
+- `src/github.ts` makes the calls to GitHub under the tick lock: each is a
+  child of its own, which the holder waits for only while its budget lasts
+  (3 s in all; `CALLBOARD_GITHUB_WAIT_MS` in a test home) and whose answer a
+  later pass reads from `<home>/github/<id>/` and the `github_calls` table. A
+  read not answered yet throws `GithubPending`, which a catch that falls back
+  to a default must let through (`letPending`). A task has one write in
+  flight at a time, settled by what its row says it was for.
+  `src/ghwrite.ts` is the child that opens a PR or edits one's text: it reads,
+  checks, and writes in one process. `src/core/ghwrites.ts` holds the rules
+  for a write whose answer was lost.
 - `src/journal.ts` lists the engineering journal for `callboard journal`.
 - `src/check.ts` is `callboard check`: it runs the repository's check
   command, or its quick command with `--quick`, and records each run by

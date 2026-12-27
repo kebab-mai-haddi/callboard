@@ -293,7 +293,10 @@ export interface PrRow {
   seen_at: string | null;
   fingerprint: string | null;
   pushed_oid: string | null;
+  /** When the last poll that was answered began: its data is as old as that, however late the answers came. */
   polled_at: string | null;
+  /** When the poll now under way began; null between polls. */
+  poll_started_at: string | null;
   due_at: string | null;
   failures: number;
   error: string | null;
@@ -317,6 +320,8 @@ export interface PublishRow {
   command: string | null;
   at: string;
   retry_at: string | null;
+  /** A failed open's or edit's: what it read on GitHub before it wrote (WriteRead), for a retry to compare with. */
+  before_json: string | null;
 }
 
 export interface PrivateCheckRow {
