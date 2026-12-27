@@ -69,6 +69,8 @@ export interface WriteRead {
   /** The highest number of a PR from the branch into the base, in any state; 0 for none. */
   newest?: number;
   text?: PrText;
+  /** On a failed open's record only: the PR it opened, while another was recorded for the task. */
+  opened?: string;
   /** The step that kept it from writing, and gh's or git's error there. */
   stop?: { at: 'push' | 'head' | 'moved' | 'list' | 'newer' | 'view' | 'changed'; error: string };
 }

@@ -987,8 +987,10 @@ export function startConsole(o: ConsoleOpts): Promise<ConsoleHandle> {
     const now = nowMs();
     const w = watcherHealth(db, o.client ?? null);
     const watcher = holderOf(WATCH_LOCK);
-    const v = viewOf(db, o.client ?? undefined);
     const tick = holderOf(TICK_LOCK);
+    // A stuck holder has its own warning, which says what to do: advice to wait for it would contradict it.
+    const held = tick !== null && stuck(tick, passesOf(db)) !== null;
+    const v = viewOf(db, o.client ?? undefined);
     return {
       ok: true,
       now,
@@ -997,8 +999,8 @@ export function startConsole(o: ConsoleOpts): Promise<ConsoleHandle> {
       requests: { inFlight: served.inFlight(), slow: served.slow().slice(0, 20) },
       stalls: served.stalls().slice(0, 20),
       actions: log.list(),
-      watcher: { pid: watcher?.pid ?? null, lastPass: w.lastPass, intervalS: w.intervalS, stale: w.stale, sessions: w.sessions, why: w.stale ? `${watcherLine(w, v)} ${watcherAdvice(w)}` : null },
-      tickLock: tick ? { pid: tick.pid, what: tick.what, since: tick.since, stuck: stuck(tick, passesOf(db)) !== null, text: holderText(tick) } : null,
+      watcher: { pid: watcher?.pid ?? null, lastPass: w.lastPass, intervalS: w.intervalS, stale: w.stale, sessions: w.sessions, why: w.stale && !held ? `${watcherLine(w, v)} ${watcherAdvice(w)}` : null },
+      tickLock: tick ? { pid: tick.pid, what: tick.what, since: tick.since, stuck: held, text: holderText(tick) } : null,
       waiting: tickWaiters().size,
     };
   };

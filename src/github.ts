@@ -22,7 +22,7 @@
 // ordinary synchronous call, and a write is waited for.
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { type DB, now, tx } from './db.ts';
 import { insideTestRoot, nowMs } from './clock.ts';
@@ -149,11 +149,14 @@ const text = (path: string) => {
   }
 };
 
-/** The pid the call's process wrote as it started, or 0 before it has. */
+/** The pid the call's wrapper wrote as it started, or 0 before it has. */
 const pidOf = (id: number) => Number(text(join(dirOf(id), 'pid')).trim()) || 0;
 
-/** Whether pid is a live process started for this call's directory, and not a later one given its number. */
-function runs(id: number, pid: number): boolean {
+/** Names the call in the environment of every process it starts, so that gh or git is known for its own when the wrapper is gone. */
+const MARK = 'CALLBOARD_GITHUB_CALL';
+
+/** Whether the call's wrapper runs: a live process with its pid, started for its directory, and not a later one given its number. */
+function wrapperRuns(id: number, pid: number): boolean {
   try {
     process.kill(pid, 0);
   } catch {
@@ -162,29 +165,56 @@ function runs(id: number, pid: number): boolean {
   return !existsSync('/proc/self/cmdline') || text(`/proc/${pid}/cmdline`).split('\0').includes(dirOf(id));
 }
 
+/** Every live process the call started. The wrapper alone may have died, while the gh it ran goes on to write. */
+function processesOfCall(id: number, pid: number): number[] {
+  if (!existsSync('/proc/self/environ')) {
+    try {
+      process.kill(-pid, 0);
+      return pid ? [-pid] : [];
+    } catch {
+      return [];
+    }
+  }
+  return readdirSync('/proc').filter((p) => /^\d+$/.test(p) && text(`/proc/${p}/environ`).split('\0').includes(`${MARK}=${dirOf(id)}`)).map(Number);
+}
+
 function exited(id: number): Ended | null {
   const status = text(join(dirOf(id), 'status')).trim();
   return status === '' ? null : { how: 'exited', code: Number(status), out: text(join(dirOf(id), 'out')), err: text(join(dirOf(id), 'err')) };
 }
 
-/** How the call ended, or null while it runs. One past its limit is ended here. */
+/**
+ * How the call ended, or null while any process of it runs: until the last
+ * has gone, a write may still reach GitHub, so nothing is made of it. One
+ * past its limit is stopped here, and has ended once it is gone.
+ */
 export function endOf(r: CallRow): Ended | null {
   const done = exited(r.id);
   if (done) return done;
   const age = nowMs() - Date.parse(r.started_at);
   // Read once: written between two looks, it would name a call that has just started as one that is gone.
   const pid = pidOf(r.id);
-  const partly = (how: 'limit' | 'gone'): Ended => exited(r.id) ?? { how, code: null, out: text(join(dirOf(r.id), 'out')), err: text(join(dirOf(r.id), 'err')) };
-  if (!pid) return age >= START_MS || age < 0 ? partly('gone') : null;
-  if (!runs(r.id, pid)) return partly('gone');
-  if (age < (r.step ? WRITE_LIMIT_MS : READ_LIMIT_MS)) return null;
-  try {
-    // Its group: the wrapper leads one, with gh or git in it.
-    process.kill(-pid, 'SIGKILL');
-  } catch {
-    /* it has just ended */
+  const over = age >= (r.step ? WRITE_LIMIT_MS : READ_LIMIT_MS);
+  if (!over) {
+    if (pid ? wrapperRuns(r.id, pid) : age >= 0 && age < START_MS) return null;
   }
-  return partly('limit');
+  const left = processesOfCall(r.id, pid);
+  if (left.length) {
+    if (over) {
+      // On file first: whoever finds it gone knows why.
+      writeFileSync(join(dirOf(r.id), 'limit'), '');
+      for (const p of left) {
+        try {
+          process.kill(p, 'SIGKILL');
+        } catch {
+          /* it has just ended */
+        }
+      }
+    }
+    return null;
+  }
+  // It may have left its status between the two looks.
+  return exited(r.id) ?? { how: existsSync(join(dirOf(r.id), 'limit')) ? 'limit' : 'gone', code: null, out: text(join(dirOf(r.id), 'out')), err: text(join(dirOf(r.id), 'err')) };
 }
 
 /** Ends reads past their limit, and forgets answers no step came back for. */
@@ -213,7 +243,7 @@ function record(db: DB, r: Omit<CallRow, 'id' | 'started_at'>): CallRow {
 }
 
 function start(r: CallRow, c: Command): void {
-  const child: ChildProcess = spawn('/bin/sh', ['-c', WRAPPER, dirOf(r.id), c.file, ...c.args], { cwd: c.cwd, env: c.env ?? process.env, detached: true, stdio: 'ignore' });
+  const child: ChildProcess = spawn('/bin/sh', ['-c', WRAPPER, dirOf(r.id), c.file, ...c.args], { cwd: c.cwd, env: { ...(c.env ?? process.env), [MARK]: dirOf(r.id) }, detached: true, stdio: 'ignore' });
   // No process (its directory is gone, say): its status says so, as a shell's would.
   child.on('error', () => {});
   if (child.pid === undefined) {

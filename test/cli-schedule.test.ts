@@ -9,10 +9,10 @@
 // The time is the test clock, advanced to each due time.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from '../src/spawn.ts';
-import { advance, basicInitiative, clockNow, fakeGh, rows, seededPair, setup, type Env } from './helpers.ts';
+import { advance, basicInitiative, clockNow, fakeGh, processesOf, rows, seededPair, setup, waitFor, type Env } from './helpers.ts';
 import { dueAfter, dueDate, parseCadence } from '../src/core/schedule.ts';
 
 const DAY = 24 * 3600_000;
@@ -515,3 +515,34 @@ test('a due run whose branch name origin is slow to answer for is queued by the 
   assert.deepEqual(runsOf(e, 'slow').map((r) => r.status), ['queued']);
   assert.equal(rows(e, "SELECT 1 FROM events WHERE kind = 'error'").length, 0);
 });
+
+for (const [how, lost] of [['its answer comes in a later pass', false], ['its process is gone with no answer', true]] as const) {
+  test(`a scheduled merge that ends between passes is not sent again before the PR is read afresh (${how})`, async (t) => {
+    const e = setup(t);
+    const gh = fakeGh(e);
+    const brief = workspace(e);
+    // No poll comes due by itself: only the read the merge asks for.
+    e.cb('config', 'set', 'pr-poll', '600');
+    e.cb('schedule', 'add', 'auto', '--initiative', 'ops', '--every', 'day', '--after', '06:00', '--brief-file', brief, '--template', 'fakesolo', '--pr', 'auto-merge');
+    toNextDue(e);
+    e.cb('tick');
+    const id = runsOf(e, 'auto')[0]!.task_id!;
+    gh.pr(11, { head: e.git('rev-parse', 'main'), checks: 'passing', headRef: task(e, id).branch });
+    e.cb('pr', '--task', id, '--url', 'https://github.com/acme/demo/pull/11', '--as', 'fake-worker');
+    e.cb('tick');
+    const report = join(e.dir, 'report.md');
+    writeFileSync(report, 'Ran the routine; PR open.\n');
+    e.cb('done', '--task', id, '--as', 'fake-worker', '--note-file', report);
+    if (lost) gh.lose('merge');
+    e.env['CALLBOARD_GITHUB_WAIT_MS'] = '0';
+    e.cb('tick');
+    await waitFor('GitHub to merge it', () => gh.view(11)['state'] === 'MERGED', { env: e });
+    const call = rows<{ id: number }>(e, "SELECT id FROM github_calls WHERE step = 'merge'")[0]!.id;
+    if (!lost) await waitFor('its answer on file', () => existsSync(join(e.home, 'github', String(call), 'status')), { env: e });
+    else await waitFor('its processes to end', () => !processesOf(e.home).some((p) => p.cmd.includes('pr merge')), { env: e });
+    e.env['CALLBOARD_GITHUB_WAIT_MS'] = '60000';
+    for (let i = 0; i < 4; i++) e.cb('tick');
+    assert.equal(gh.calls().filter((c) => c.startsWith('pr merge')).length, 1);
+    assert.ok(task(e, id).closed_at, 'the read found it merged');
+  });
+}

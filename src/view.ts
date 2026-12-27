@@ -25,8 +25,8 @@ import { short } from './core/docs.ts';
 import { type Background, type Procs, backgroundText, idleAfterMinutes, idleBackground, lazyProcs, waitingAfterMinutes } from './background.ts';
 import { blockingCheck, hitsOf } from './privacy.ts';
 import { placesSummary, redact } from './core/privacy.ts';
-import { ciJobs, prSummary } from './prwatch.ts';
-import { bodyDrift, publishProblem } from './publish.ts';
+import { ciJobs, parsePrUrl, prSummary } from './prwatch.ts';
+import { bodyDrift, openedBeside, publishProblem } from './publish.ts';
 import { diffSummary } from './core/document.ts';
 import { createHash } from 'node:crypto';
 import { describePrompt, stoppedAfterMinutes, unsignalledStop } from './speakers.ts';
@@ -640,7 +640,14 @@ function prItems(c: Ctx, t: TaskRow & { ini_name: string }, unscoped: boolean): 
     });
   }
   const failed = publishProblem(c.db, t);
-  if (failed) {
+  const beside = failed && openedBeside(failed);
+  if (failed && beside) {
+    const n = parsePrUrl(beside)!.number;
+    items.push({
+      ...base, key: `publish:${t.id}:P${failed.id}`, kind: 'publish', at: failed.at, text: `${failed.error}.`,
+      action: `close #${n} if it is not wanted: gh pr close ${beside}; or follow it instead: callboard pr --task ${t.id} --url ${beside}. To clear this: callboard pr retry ${t.id}`,
+    });
+  } else if (failed) {
     const what = failed.step === 'push'
       ? `push ${failed.commit_sha!.slice(0, 10)}, the converged commit, to ${t.branch} on origin`
       : failed.step === 'open' ? `open the PR for ${t.branch} with the body you approved in Q${failed.question_id}` : `set the body you approved in Q${failed.question_id} on the PR`;

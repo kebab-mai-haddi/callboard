@@ -335,6 +335,18 @@ What differs from the plan:
   whatever its outcome, so a failure said after GitHub merged it closes the
   task too.
 
+The review of the code (round 6) found four faults, each reproduced by a
+failing test before its fix:
+
+- A merge that ended between passes was sent again from the state read
+  before it. A run's PR now merges only on a read made after the last write.
+- A call whose wrapper alone had died was settled while its `gh` could still
+  write. Every process of a call now carries its directory in the
+  environment (`CALLBOARD_GITHUB_CALL`), and it has ended when none is left.
+- A late create replaced a PR recorded by hand meanwhile. The recorded PR
+  stays, and `[publish]` names the other.
+- The console's health view said to wait for a holder it called stuck.
+
 Found while building: a call was taken for dead when its child wrote its pid
 between two looks at the file. The pid is read once now. The older CI and
 schedule tests showed it.

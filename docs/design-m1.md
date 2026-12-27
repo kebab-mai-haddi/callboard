@@ -2622,7 +2622,13 @@ at GitHub before it records anything:
   before the first attempt. Text someone else wrote since stays, and
   `[pr-body-edited]` offers both.
 - A push is made again (it is never forced); a briefing's comment is looked
-  for by its marker; a merge waits for the PR to be read again.
+  for by its marker; after any merge, answered or not, nothing merges until
+  the PR has been read again.
+
+A call counts as ended only once every process it started has gone, so a
+`gh` that outlives its wrapper is never taken for a lost one. When a PR was
+recorded for the task (`callboard pr`) while Callboard's own open was under
+way, the recorded one stays, and `[publish]` names the one opened.
 
 - **Merged.** The author is told "PR #N merged as <sha>; your work is
   done: stop here" (`pr-merged:<n>`), and `[merged]` asks the developer

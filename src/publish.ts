@@ -382,6 +382,15 @@ function settleOpen(c: Out, task: TaskRow, r: CallRow, end: Ended, finish: (fn: 
   });
   const opened = (url: string, how = 'opened') => finish(() => {
     const pr = parsePrUrl(url)!;
+    const had = q.pr(c.db, task.id);
+    if (had && had.url !== url) {
+      // An open starts only while no PR is recorded, so someone recorded this one meanwhile: it stays, and the developer decides about the other.
+      const error = `Callboard opened PR #${pr.number} (${url}) for ${task.branch}, but PR #${had.number} was recorded for ${task.id} meanwhile, so #${had.number} stays the task's`;
+      record(c, task, { step: 'open', commit_sha: null, question_id: x.question, status: 'failed', error, command: null, before: { opened: url } });
+      logEvent(c.db, 'publish-failed', error, { task: task.id });
+      c.out(`${task.id}: ${error}`);
+      return;
+    }
     run(c.db, 'DELETE FROM prs WHERE task_id = ?', task.id);
     // Its head is the branch Callboard pushed, in the repository it opened it in.
     run(c.db, "INSERT INTO prs (task_id, url, repo, number, recorded_at, recorded_by, body_question, head_repo, head_ref) VALUES (?, ?, ?, ?, ?, 'callboard', ?, ?, ?)",
@@ -565,6 +574,12 @@ export function publishProblem(db: DB, task: TaskRow): PublishRow | undefined {
   for (const r of failed) {
     const latest = r.step === 'push' ? lastAttempt(db, task.id, 'push', { commit: r.commit_sha! }) : lastAttempt(db, task.id, r.step, { question: r.question_id! });
     if (latest?.id !== r.id || !waiting(r)) continue;
+    // A PR opened beside the one recorded waits until the developer clears it, or follows it instead.
+    const other = openedBeside(r);
+    if (other) {
+      if (pr?.url === other) continue;
+      return r;
+    }
     // A push stays outstanding until its commit is on origin, or Callboard pushed a later converged commit since.
     if (r.step === 'push' && (pushed(db, task, r.commit_sha!) || one(db, "SELECT 1 FROM publishes WHERE task_id = ? AND step = 'push' AND status = 'done' AND id > ?", task.id, r.id))) continue;
     if (r.step === 'open' && (pr || r.question_id !== approved)) continue;
@@ -572,6 +587,11 @@ export function publishProblem(db: DB, task: TaskRow): PublishRow | undefined {
     return r;
   }
   return undefined;
+}
+
+/** The PR an open made while another was recorded for the task, or null. */
+export function openedBeside(r: PublishRow): string | null {
+  return r.step === 'open' ? beforeOf(r)?.opened ?? null : null;
 }
 
 /** callboard pr retry: the failed attempts Callboard tries again on its next pass; how many. */

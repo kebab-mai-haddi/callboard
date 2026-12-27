@@ -365,6 +365,10 @@ export function mergeStand(c: Ctx, s: ScheduleRow, r: RunRow, t: TaskRow): Merge
   // The worker names the PR it records: only the run's own branch, into the task's base, is the run's work, merged or not (checked above).
   if (pr.state === 'MERGED') return { act: 'close', why: `PR #${pr.number} merged` };
   if (pr.state === 'CLOSED') return { act: 'hold', why: `PR #${pr.number} was closed without merging`, pr };
+  // Merged, though GitHub's read does not show it yet (or it waits in a merge queue): never merged twice.
+  if (r.merged_at && r.merge_head === pr.head_oid) return { act: 'wait', why: `Callboard merged PR #${pr.number}, which GitHub does not show as merged yet` };
+  // A read asked for and not made yet: a merge or a push of Callboard's ended since the last one, so what it said may no longer hold.
+  if (!pr.due_at) return { act: 'wait', why: `PR #${pr.number} is to be read again first` };
   // Nor on what is older than a read GitHub has not answered yet.
   if (pr.poll_started_at) return { act: 'wait', why: `GitHub has not answered the read of PR #${pr.number} begun at ${pr.poll_started_at} yet` };
   // What a failed read left is stale: nothing merges on it.

@@ -9,7 +9,7 @@ import { once } from 'node:events';
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { ROOT, advance, basicInitiative, clockNow, fakeGh, rows, seededConverged, seededPair, setup, waitFor, type Env, type FakeGh } from './helpers.ts';
+import { ROOT, advance, basicInitiative, clockNow, fakeGh, processesOf, rows, seededConverged, seededPair, setup, waitFor, type Env, type FakeGh } from './helpers.ts';
 
 /** Three tasks more, each with an open PR that is due. */
 function openPrs(e: Env, gh: FakeGh): void {
@@ -398,3 +398,66 @@ test('while GitHub has not said whether the repository is public, nothing is che
   assert.match(items(e), /\[private-name\]/);
   assert.equal(rows(e, "SELECT 1 FROM settings WHERE key LIKE 'private-check-owed:%'").length, 0);
 });
+
+test('a write whose wrapper alone died still counts as under way while gh runs: nothing settles before it ends, and it lands on no later edit of Callboard\'s', async (t) => {
+  const e = setup(t);
+  const { gh, task, approveNew } = await withNewBody(e);
+  e.env['CALLBOARD_GITHUB_WAIT_MS'] = '0';
+  gh.slow(1500);
+  const q = approveNew('The new body.\n');
+  await e.tickUntil('gh pr edit to start', () => edits(gh) === 1);
+  const id = rows<{ id: number }>(e, "SELECT id FROM github_calls WHERE step = 'body'")[0]!.id;
+  const pid = Number(readFileSync(join(e.home, 'github', String(id), 'pid'), 'utf8').trim());
+  assert.ok(processesOf(e.home).some((p) => p.pid === pid && p.cmd.includes(join('github', String(id)))), 'the wrapper');
+  process.kill(pid, 'SIGKILL');
+  gh.slow(null);
+  // Time enough for a read of the PR, were one to be taken for the outcome.
+  e.env['CALLBOARD_GITHUB_WAIT_MS'] = '60000';
+  e.cb('tick');
+  assert.ok(gh.view(7).body !== 'The new body.\n', 'gh has not written yet');
+  assert.ok(writing(e, 'body'), 'so its write is not settled');
+  await e.tickUntil('the edit recorded', () => pr(e, task)!.body_question === q);
+  assert.equal(gh.view(7).body, 'The new body.\n');
+  assert.equal(edits(gh), 1);
+});
+
+test('a write past its limit is ended, whole, before it is settled', async (t) => {
+  const e = setup(t);
+  const { gh, old, approveNew } = await withNewBody(e);
+  e.env['CALLBOARD_GITHUB_WAIT_MS'] = '0';
+  gh.slow(20_000);
+  approveNew('The new body.\n');
+  await e.tickUntil('the edit to start', () => writing(e, 'body'));
+  gh.slow(null);
+  advance(e, 121_000);
+  await e.tickUntil('the failure', () => /\[publish\]/.test(items(e)));
+  assert.match(items(e), /gh pr edit did not answer in 120 seconds/);
+  assert.ok(!processesOf(e.home).some((p) => p.cmd.includes('ghwrite')), 'nothing of it runs on');
+  assert.equal(gh.view(7).body, old);
+});
+
+for (const lost of [false, true]) {
+  test(`a PR recorded by hand while Callboard's own open was under way stays the task's, and the one opened is shown (${lost ? 'its answer lost' : 'its answer on file'})`, async (t) => {
+    const e = setup(t);
+    const { gh, task, commit, approve } = converged(e);
+    approve();
+    e.env['CALLBOARD_GITHUB_WAIT_MS'] = '0';
+    if (lost) gh.failAfter('create', 'net/http: TLS handshake timeout');
+    await e.tickUntil('GitHub to open #7', () => gh.view(7).title);
+    const id = rows<{ id: number }>(e, "SELECT id FROM github_calls WHERE step = 'open'")[0]!.id;
+    await waitFor('its answer on file', () => existsSync(join(e.home, 'github', String(id), 'status')), { env: e });
+    gh.pr(33, { head: commit, headRef: 'other' });
+    e.cb('pr', '--task', task, '--url', 'https://github.com/acme/demo/pull/33');
+    e.env['CALLBOARD_GITHUB_WAIT_MS'] = '60000';
+    for (let i = 0; i < 3; i++) e.cb('tick');
+    assert.equal(pr(e, task)!.number, 33);
+    const att = items(e);
+    assert.match(att, /\[publish\][^\n]*\n {3}Callboard opened PR #7 \(https:\/\/github\.com\/acme\/demo\/pull\/7\) for feat\/demo, but PR #33 was recorded for demo\.1 meanwhile, so #33 stays the task's\./);
+    assert.match(att, /→ close #7 if it is not wanted: gh pr close https:\/\/github\.com\/acme\/demo\/pull\/7; or follow it instead: callboard pr --task demo\.1 --url https:\/\/github\.com\/acme\/demo\/pull\/7\. To clear this: callboard pr retry demo\.1/);
+    e.cb('pr', 'retry', task);
+    e.cb('tick');
+    assert.doesNotMatch(items(e), /\[publish\]/);
+    assert.equal(creates(gh), 1);
+    assert.equal(pr(e, task)!.number, 33);
+  });
+}
