@@ -119,8 +119,10 @@ test('a notify runner that cannot start leaves a notify-failed event', async (t)
   const task = basicInitiative(e, { profileDir: e.profile('acme') });
   e.cb('config', 'set', 'notify-command', notifier(e).cmd);
   e.cb('ask', '--task', task, 'First question?');
-  // Node ends before it reaches the runner's code.
-  const r = e.cbRaw({ NODE_OPTIONS: `--require ${join(e.dir, 'missing.cjs')}` }, 'tick');
+  // Node ends before it reaches the runner's code; only the runner's, as the tick is a process too under CALLBOARD_TEST_SPAWN=1.
+  const preload = join(e.dir, 'no-runner.cjs');
+  writeFileSync(preload, "if (process.argv[2] === 'notify-run') process.exit(1);\n");
+  const r = e.cbRaw({ NODE_OPTIONS: `${e.env['NODE_OPTIONS'] ?? ''} --require=${preload}`.trim() }, 'tick');
   assert.equal(r.status, 0, r.out);
   await waitFor('the failure event', () => {
     e.cb('tick');
