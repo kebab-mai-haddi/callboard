@@ -1,8 +1,8 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-26
-updated: 2026-12-26
-prs: []
+updated: 2026-12-27
+prs: [180]
 beta_skills: []
 ---
 
@@ -61,6 +61,21 @@ released one, and the command's text fail. Two pass there and pin what must
 not change: a delegate's release does not cover the developer's typing, and a
 message the rollout does not show holds.
 
+## Outcome
+
+Shipped in [PR #180](https://github.com/thinkingfish/callboard/pull/180),
+which merges the branch `codex-release`. The developer's release now covers
+every prompt the harness's log dates before it, including one Codex reports
+only when its turn ends. A prompt typed after the release still holds the
+session, except within the 30-second grace above.
+
+- **Review.** Converged at round 3 on a6b826b.
+- **Check (measured).** `npm run check` passed on a clean tree of a6b826b in
+  6m 56s, recorded by `callboard check`: 1,270 unit and CLI tests and 168
+  end-to-end tests.
+- **Not verified.** The tests simulate Codex's rollout and hooks. Live Codex
+  timing and compaction were not exercised.
+
 ## Deferred or Reopen Items
 
 - When Codex compacts a thread and its messages are judged again, a released
@@ -68,4 +83,8 @@ message the rollout does not show holds.
 
 ## Appendix: Skills Invoked
 
+The author's session was replaced before the entry closed, so this list may be
+incomplete.
+
 - `superpowers:test-driven-development`
+- `engineering-journal`: closing this entry.
