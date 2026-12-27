@@ -152,6 +152,13 @@ const text = (path: string) => {
 /** The pid the call's wrapper wrote as it started, or 0 before it has. */
 const pidOf = (id: number) => Number(text(join(dirOf(id), 'pid')).trim()) || 0;
 
+let proc = '/proc';
+
+/** For tests: where processes are read (a directory without them stands for a system that has no /proc); null for /proc. */
+export function useProcDir(dir: string | null): void {
+  proc = dir ?? '/proc';
+}
+
 /** Names the call in the environment of every process it starts, so that gh or git is known for its own when the wrapper is gone. */
 const MARK = 'CALLBOARD_GITHUB_CALL';
 
@@ -162,20 +169,50 @@ function wrapperRuns(id: number, pid: number): boolean {
   } catch {
     return false;
   }
-  return !existsSync('/proc/self/cmdline') || text(`/proc/${pid}/cmdline`).split('\0').includes(dirOf(id));
+  return !existsSync(join(proc, 'self', 'cmdline')) || text(join(proc, String(pid), 'cmdline')).split('\0').includes(dirOf(id));
 }
 
-/** Every live process the call started. The wrapper alone may have died, while the gh it ran goes on to write. */
-function processesOfCall(id: number, pid: number): number[] {
-  if (!existsSync('/proc/self/environ')) {
-    try {
-      process.kill(-pid, 0);
-      return pid ? [-pid] : [];
-    } catch {
-      return [];
-    }
+/** Whether a process can be told for a call's own here (MARK). */
+const canTell = () => existsSync(join(proc, 'self', 'environ'));
+
+/** Every live process the call started, each shown to be its own. The wrapper alone may have died, while the gh it ran goes on to write. */
+function processesOfCall(id: number): number[] {
+  return readdirSync(proc).filter((p) => /^\d+$/.test(p) && text(join(proc, p, 'environ')).split('\0').includes(`${MARK}=${dirOf(id)}`)).map(Number);
+}
+
+/** Whether some process group has the number the call's had: where processes cannot be read, it may be the call's or, its number used again, any other job's. */
+function groupInUse(pid: number): boolean {
+  if (!(pid > 0)) return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (e) {
+    // It exists, and is someone else's to signal.
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
   }
-  return readdirSync('/proc').filter((p) => /^\d+$/.test(p) && text(`/proc/${p}/environ`).split('\0').includes(`${MARK}=${dirOf(id)}`)).map(Number);
+}
+
+const overLimit = (r: CallRow) => nowMs() - Date.parse(r.started_at) >= (r.step ? WRITE_LIMIT_MS : READ_LIMIT_MS);
+
+/**
+ * The task's write that is past its limit and cannot be told ended or not,
+ * with its process group: processes cannot be read here, and a group with
+ * that number exists. Callboard never signals it, since it may be another
+ * job's, and publishes nothing else for the task until it is gone or the
+ * developer says it is (sayGone).
+ */
+export function unsureWrite(db: DB, taskId: string): { r: CallRow; group: number } | null {
+  const r = writeOf(db, taskId);
+  if (!r || canTell() || exited(r.id) || existsSync(join(dirOf(r.id), 'gone')) || !overLimit(r)) return null;
+  const group = pidOf(r.id);
+  return groupInUse(group) ? { r, group } : null;
+}
+
+/** callboard pr retry: the developer looked, and the write unsureWrite names does not run. Whether there was one. */
+export function sayGone(db: DB, taskId: string): boolean {
+  const u = unsureWrite(db, taskId);
+  if (u) writeFileSync(join(dirOf(u.r.id), 'gone'), '');
+  return !!u;
 }
 
 function exited(id: number): Ended | null {
@@ -186,7 +223,8 @@ function exited(id: number): Ended | null {
 /**
  * How the call ended, or null while any process of it runs: until the last
  * has gone, a write may still reach GitHub, so nothing is made of it. One
- * past its limit is stopped here, and has ended once it is gone.
+ * past its limit is stopped here, and has ended once it is gone. Only a
+ * process shown to be the call's own is ever signalled.
  */
 export function endOf(r: CallRow): Ended | null {
   const done = exited(r.id);
@@ -194,27 +232,30 @@ export function endOf(r: CallRow): Ended | null {
   const age = nowMs() - Date.parse(r.started_at);
   // Read once: written between two looks, it would name a call that has just started as one that is gone.
   const pid = pidOf(r.id);
-  const over = age >= (r.step ? WRITE_LIMIT_MS : READ_LIMIT_MS);
-  if (!over) {
-    if (pid ? wrapperRuns(r.id, pid) : age >= 0 && age < START_MS) return null;
+  const over = overLimit(r);
+  if (!over && (pid ? wrapperRuns(r.id, pid) : age >= 0 && age < START_MS)) return null;
+  const file = (name: string) => join(dirOf(r.id), name);
+  // It may have left its status between the two looks.
+  const ended = (how: 'limit' | 'gone'): Ended => exited(r.id) ?? { how, code: null, out: text(file('out')), err: text(file('err')) };
+  if (!canTell()) {
+    if (existsSync(file('gone')) || !groupInUse(pid)) return ended('gone');
+    // A read left running does no harm; a write may still land, so it holds the task (unsureWrite).
+    return over && !r.step ? ended('limit') : null;
   }
-  const left = processesOfCall(r.id, pid);
-  if (left.length) {
-    if (over) {
-      // On file first: whoever finds it gone knows why.
-      writeFileSync(join(dirOf(r.id), 'limit'), '');
-      for (const p of left) {
-        try {
-          process.kill(p, 'SIGKILL');
-        } catch {
-          /* it has just ended */
-        }
+  const left = processesOfCall(r.id);
+  if (!left.length) return ended(existsSync(file('limit')) ? 'limit' : 'gone');
+  if (over) {
+    // On file first: whoever finds it gone knows why.
+    writeFileSync(file('limit'), '');
+    for (const p of left) {
+      try {
+        process.kill(p, 'SIGKILL');
+      } catch {
+        /* it has just ended */
       }
     }
-    return null;
   }
-  // It may have left its status between the two looks.
-  return exited(r.id) ?? { how: existsSync(join(dirOf(r.id), 'limit')) ? 'limit' : 'gone', code: null, out: text(join(dirOf(r.id), 'out')), err: text(join(dirOf(r.id), 'err')) };
+  return null;
 }
 
 /** Ends reads past their limit, and forgets answers no step came back for. */

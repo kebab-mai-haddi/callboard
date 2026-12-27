@@ -347,6 +347,11 @@ failing test before its fix:
   stays, and `[publish]` names the other.
 - The console's health view said to wait for a holder it called stuck.
 
+Round 8 found two more, again with failing tests first. Without `/proc`, a
+call left by a reboot could have killed a process group that had taken its
+number; nothing is signalled now unless it is shown to be the call's. And a
+PR recorded in another spelling of its URL was taken for a different PR.
+
 Found while building: a call was taken for dead when its child wrote its pid
 between two looks at the file. The pid is read once now. The older CI and
 schedule tests showed it.

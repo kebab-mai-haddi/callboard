@@ -25,6 +25,7 @@ import { short } from './core/docs.ts';
 import { type Background, type Procs, backgroundText, idleAfterMinutes, idleBackground, lazyProcs, waitingAfterMinutes } from './background.ts';
 import { blockingCheck, hitsOf } from './privacy.ts';
 import { placesSummary, redact } from './core/privacy.ts';
+import { unsureWrite } from './github.ts';
 import { ciJobs, parsePrUrl, prSummary } from './prwatch.ts';
 import { bodyDrift, openedBeside, publishProblem } from './publish.ts';
 import { diffSummary } from './core/document.ts';
@@ -637,6 +638,14 @@ function prItems(c: Ctx, t: TaskRow & { ini_name: string }, unscoped: boolean): 
       text: redact(`Commit ${check.commit_sha.slice(0, 10)} of ${t.branch} holds a name you marked private, in ${placesSummary(hits)}; ${where}. Its author is told not to push it when the review converges.`, names),
       action: `nothing, if it should be removed: the author removes it. If it is fine to publish: callboard private-name dismiss ${t.id}`,
       ...(unscoped ? { secret: `Names found: ${names.join(', ')}` } : {}),
+    });
+  }
+  const unsure = unsureWrite(c.db, t.id);
+  if (unsure) {
+    items.push({
+      ...base, key: `publish:${t.id}:G${unsure.r.id}`, kind: 'publish', at: unsure.r.started_at,
+      text: `Callboard cannot tell whether ${unsure.r.what}, begun ${ago(unsure.r.started_at)}, still runs as process group ${unsure.group}, so it stops nothing and publishes nothing else for ${t.id} meanwhile.`,
+      action: `see whether it runs: ps -o pid,lstart,command -g ${unsure.group}; once it does not: callboard pr retry ${t.id}`,
     });
   }
   const failed = publishProblem(c.db, t);

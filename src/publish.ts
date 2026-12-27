@@ -23,7 +23,7 @@ import { placesOf, redact, scanText } from './core/privacy.ts';
 import { githubRefPath } from './core/check.ts';
 import { LISTED_FIELDS, STOPPED, editOutcome, listArgs, ownPr, sameBody, type ListedPr, type PrText, type WriteRead, type WriteSpec } from './core/ghwrites.ts';
 import { type CallRow, type Ended, firstLine, letPending, settleWrites, startWrite, writeError, writeFile, writeOf } from './github.ts';
-import { parsePrUrl, pollAgain, viewerLogin } from './prwatch.ts';
+import { parsePrUrl, pollAgain, samePr, viewerLogin } from './prwatch.ts';
 import { storeVersion } from './documents.ts';
 import { all, one, q, run, type DocumentRow, type PrRow, type PublishRow, type QuestionRow, type TaskRow } from './store.ts';
 import { lineDiff, type DiffLine } from './core/document.ts';
@@ -383,7 +383,7 @@ function settleOpen(c: Out, task: TaskRow, r: CallRow, end: Ended, finish: (fn: 
   const opened = (url: string, how = 'opened') => finish(() => {
     const pr = parsePrUrl(url)!;
     const had = q.pr(c.db, task.id);
-    if (had && had.url !== url) {
+    if (had && !samePr(had.url, url)) {
       // An open starts only while no PR is recorded, so someone recorded this one meanwhile: it stays, and the developer decides about the other.
       const error = `Callboard opened PR #${pr.number} (${url}) for ${task.branch}, but PR #${had.number} was recorded for ${task.id} meanwhile, so #${had.number} stays the task's`;
       record(c, task, { step: 'open', commit_sha: null, question_id: x.question, status: 'failed', error, command: null, before: { opened: url } });
@@ -474,7 +474,10 @@ function settleBody(c: Out, task: TaskRow, r: CallRow, end: Ended, finish: (fn: 
     c.out(`${task.id}: PR #${x.number} body not set: ${error}`);
   });
   /** The PR now carries this question's approval, with this body; a poll under way may have read the one before. */
-  const carries = (body: string) => run(c.db, 'UPDATE prs SET body_question = ?, body = ?, fingerprint = NULL, poll_started_at = NULL WHERE task_id = ? AND url = ?', x.question, body, task.id, x.url);
+  const carries = (body: string) => {
+    const pr = q.pr(c.db, task.id);
+    if (pr && samePr(pr.url, x.url)) run(c.db, 'UPDATE prs SET body_question = ?, body = ?, fingerprint = NULL, poll_started_at = NULL WHERE task_id = ?', x.question, body, task.id);
+  };
   const done = () => finish(() => {
     // The next poll reads the body afresh, whatever it read before.
     carries(x.body);
@@ -577,7 +580,7 @@ export function publishProblem(db: DB, task: TaskRow): PublishRow | undefined {
     // A PR opened beside the one recorded waits until the developer clears it, or follows it instead.
     const other = openedBeside(r);
     if (other) {
-      if (pr?.url === other) continue;
+      if (pr && samePr(pr.url, other)) continue;
       return r;
     }
     // A push stays outstanding until its commit is on origin, or Callboard pushed a later converged commit since.

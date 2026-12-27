@@ -2626,7 +2626,12 @@ at GitHub before it records anything:
   the PR has been read again.
 
 A call counts as ended only once every process it started has gone, so a
-`gh` that outlives its wrapper is never taken for a lost one. When a PR was
+`gh` that outlives its wrapper is never taken for a lost one. Callboard
+signals only a process it can show to be the call's own, by a variable in
+its environment. On a system without `/proc` it cannot, so it signals
+nothing: a write past its limit whose process group number is still in use
+holds the task's publishing, and `[publish]` asks the developer to look and
+say so with `callboard pr retry`. When a PR was
 recorded for the task (`callboard pr`) while Callboard's own open was under
 way, the recorded one stays, and `[publish]` names the one opened.
 

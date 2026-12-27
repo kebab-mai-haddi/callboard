@@ -6,9 +6,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { useProcDir } from '../src/github.ts';
 import { ROOT, advance, basicInitiative, clockNow, fakeGh, processesOf, rows, seededConverged, seededPair, setup, waitFor, type Env, type FakeGh } from './helpers.ts';
 
 /** Three tasks more, each with an open PR that is due. */
@@ -461,3 +462,76 @@ for (const lost of [false, true]) {
     assert.equal(pr(e, task)!.number, 33);
   });
 }
+
+test('where processes cannot be read, a stale write whose group number is in use is never signalled: the write stays guarded, and the developer is asked', (t) => {
+  const e = setup(t);
+  const { gh, task, commit, approve } = converged(e);
+  // A reboot left a push behind, and its group's number belongs to some other job now.
+  const group = 424242;
+  const db = new DatabaseSync(join(e.home, 'callboard.db'), { timeout: 5000 });
+  const id = Number(db.prepare("INSERT INTO github_calls (key, task_id, step, what, ctx_json, started_at) VALUES ('write|demo.1', 'demo.1', 'push', 'pushing it', ?, ?)")
+    .run(JSON.stringify({ commit, slug: 'acme/demo', local: true }), new Date(clockNow(e)).toISOString()).lastInsertRowid);
+  db.close();
+  mkdirSync(join(e.home, 'github', String(id)), { recursive: true });
+  writeFileSync(join(e.home, 'github', String(id), 'pid'), `${group}\n`);
+  const sent: [number, string | number | undefined][] = [];
+  const kill = process.kill;
+  process.kill = ((pid: number, signal?: string | number) => {
+    if (Math.abs(pid) !== group) return kill.call(process, pid, signal);
+    sent.push([pid, signal]);
+    return true;
+  }) as typeof process.kill;
+  useProcDir(join(e.dir, 'no-proc'));
+  t.after(() => {
+    process.kill = kill;
+    useProcDir(null);
+  });
+  approve();
+  advance(e, 121_000);
+  for (let i = 0; i < 3; i++) e.cb('tick');
+  assert.ok(sent.length > 0, 'it was looked at');
+  assert.deepEqual(sent.filter(([, s]) => s !== 0), [], 'and sent no signal');
+  assert.ok(writing(e, 'push'), 'its outcome is not known');
+  assert.equal(creates(gh), 0, 'so nothing else is published');
+  const att = items(e);
+  assert.match(att, /\[publish\][^\n]*\n {3}Callboard cannot tell whether pushing it, begun [^\n]*, still runs as process group 424242, so it stops nothing and publishes nothing else for demo\.1 meanwhile\./);
+  assert.match(att, /→ see whether it runs: ps -o pid,lstart,command -g 424242; once it does not: callboard pr retry demo\.1/);
+  // The developer says it is gone: it is settled as any lost push, and the PR opens.
+  e.cb('pr', 'retry', task);
+  for (let i = 0; i < 3; i++) e.cb('tick');
+  assert.deepEqual(sent.filter(([, s]) => s !== 0), []);
+  assert.equal(creates(gh), 1);
+  assert.doesNotMatch(items(e), /\[publish\]/);
+});
+
+test('the PR Callboard opened, recorded by hand in another spelling of its URL, is no conflict', async (t) => {
+  const e = setup(t);
+  const { gh, task, approve } = converged(e);
+  approve();
+  e.env['CALLBOARD_GITHUB_WAIT_MS'] = '0';
+  await e.tickUntil('GitHub to open #7', () => gh.view(7).title);
+  const id = rows<{ id: number }>(e, "SELECT id FROM github_calls WHERE step = 'open'")[0]!.id;
+  await waitFor('its answer on file', () => existsSync(join(e.home, 'github', String(id), 'status')), { env: e });
+  e.cb('pr', '--task', task, '--url', 'https://github.com/acme/demo/pull/7/#issuecomment-123');
+  e.env['CALLBOARD_GITHUB_WAIT_MS'] = '60000';
+  e.cb('tick');
+  assert.doesNotMatch(items(e), /\[publish\]|gh pr close/);
+  assert.equal(pr(e, task)!.number, 7);
+  assert.equal(done(e, 'open'), 1);
+});
+
+test('following the opened PR from the conflict item, by another spelling of its URL, clears the item', async (t) => {
+  const e = setup(t);
+  const { gh, task, commit, approve } = converged(e);
+  approve();
+  e.env['CALLBOARD_GITHUB_WAIT_MS'] = '0';
+  await e.tickUntil('GitHub to open #7', () => gh.view(7).title);
+  gh.pr(33, { head: commit, headRef: 'other' });
+  e.cb('pr', '--task', task, '--url', 'https://github.com/acme/demo/pull/33');
+  await e.tickUntil('the conflict', () => /gh pr close/.test(items(e)));
+  e.env['CALLBOARD_GITHUB_WAIT_MS'] = '60000';
+  e.cb('pr', '--task', task, '--url', 'https://github.com/acme/demo/pull/7/#issuecomment-123');
+  e.cb('tick');
+  assert.equal(pr(e, task)!.number, 7);
+  assert.doesNotMatch(items(e), /\[publish\]|gh pr close/);
+});

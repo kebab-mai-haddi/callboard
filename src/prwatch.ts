@@ -34,6 +34,12 @@ export function parsePrUrl(url: string): { repo: string; number: number } | null
   return m ? { repo: m[1]!.toLowerCase(), number: Number(m[2]) } : null;
 }
 
+/** Whether two URLs name one pull request, however each is spelled (a trailing slash, a comment's anchor). */
+export function samePr(a: string, b: string): boolean {
+  const [x, y] = [parsePrUrl(a), parsePrUrl(b)];
+  return !!x && !!y && x.repo === y.repo && x.number === y.number;
+}
+
 export interface FailingCheck {
   name: string;
   /** The Actions run id, when the check links to one. */
