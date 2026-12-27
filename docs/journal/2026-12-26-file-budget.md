@@ -56,6 +56,13 @@ the shutdown of #168; nothing the file started is left behind.
   on its own processes. A file has no process group of its own, as node:test
   starts it and Node cannot set one, so its processes are found by parent in
   `/proc`.
+- **A stopped run waits for the files it is ending.** `node --test` may end
+  with the file while a child that ignores SIGTERM still has its grace time.
+  A signal then found no test process, and the runner exited and left the
+  child running (review round 1).
+- **Every run's budgets read the recorded times**, also a run that passes
+  `node --test` options of its own, which neither orders its files by them nor
+  records any (review round 1).
 - **A process seen under the file stays the file's when its parent ends**,
   while it is in the run's process group. One that left the group is let go:
   a tmux server may be the developer's.
@@ -67,7 +74,9 @@ the shutdown of #168; nothing the file started is left behind.
 - `test/file-budget.test.ts`: the budget's rules on made-up process lists.
 - `test/runner-budget.test.ts`: the runner ends a unit file with a child that
   ignores SIGTERM, and an end-to-end file that exits 0 at SIGTERM. Neither
-  leaves a process, a directory, or a held place.
+  leaves a process, a directory, or a held place. A run stopped while it ends
+  a file leaves none either, and a recorded time gives the same budget with
+  and without an option of the run's own.
 - `test/cpugate.test.ts`: the gate says which files it holds.
 
 ## Outcome

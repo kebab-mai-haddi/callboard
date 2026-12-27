@@ -3,14 +3,14 @@
 // ran. The budget's own rules are in test/file-budget.test.ts.
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { TIMES_FILE } from './file-times.ts';
-import { alive, machine, quick, summary, testDir } from './runner-helpers.ts';
+import { alive, atEnd, machine, quick, runner, summary, testDir, until } from './runner-helpers.ts';
 
 /** The pids the held-open fixture recorded: its own, and its child's. */
 function heldPids(dir: string): number[] {
-  const probe = readdirSync(dir).find((n) => n.startsWith('probe-quick-'))!;
+  const probe = readdirSync(dir).find((n) => n.startsWith('probe-'))!;
   return readFileSync(join(dir, probe, 'held-pids'), 'utf8').split(' ').map(Number);
 }
 
@@ -40,4 +40,36 @@ test('an end-to-end file that outlives its budget fails its tier, though it exit
   assert.equal(q.code, 1, q.out);
   assert.match(summary(q.out), /^Quick check failed [^]*\n  unit files: passed [^]*\n  end-to-end files: failed in \d+s, 1 \(2 at once\):\n    \.\.\/runner\/e2e-held-open\.ts\n  ended past its budget: \.\.\/runner\/e2e-held-open\.ts\n  left behind: nothing$/);
   leftNothing(t, dir);
+});
+
+test('a runner signalled while it ends a file waits for what the file ran, though node --test has ended', async (t) => {
+  const dir = testDir(t);
+  const r = runner(t, dir, 'a', { ...machine(t, dir).env, ...BUDGET, RUNNER_STUBBORN: '1' }, 'held-open.ts');
+  await until('the fixture runs its child', () => existsSync(join(dir, 'probe-a', 'held-pids')));
+  const [file, child] = heldPids(dir) as [number, number];
+  atEnd(t, () => {
+    if (alive(child)) process.kill(child, 'SIGKILL');
+  });
+  // node --test's process, the file's parent.
+  const phase = Number(readFileSync(`/proc/${file}/stat`, 'utf8').split(') ')[1]!.split(' ')[1]);
+  await until('the file and node --test have ended', () => !alive(file) && !alive(phase));
+  assert.ok(alive(child), 'the child ignored SIGTERM, and has its grace time');
+  r.child.kill('SIGTERM');
+  assert.equal(await r.exited, 130);
+  leftNothing(t, dir);
+});
+
+test('a file\'s recorded time gives it its budget whether or not the run passes node --test options of its own', async (t) => {
+  const dir = testDir(t);
+  const env = machine(t, dir).env;
+  const file = 'test/unit.test.ts';
+  assert.equal((await quick(t, dir, [file], env, 'full')).code, 0);
+  // It took a minute last time, so it has ten: it now runs 4 s, past the least of 2 s.
+  const store = JSON.parse(readFileSync(join(dir, TIMES_FILE), 'utf8')) as Record<string, Record<string, number>>;
+  store[Object.keys(store)[0]!] = { [file]: 60_000 };
+  for (const own of [[], ['--test-name-pattern=.*']]) {
+    writeFileSync(join(dir, TIMES_FILE), JSON.stringify(store));
+    const run = await quick(t, dir, [...own, file], { ...env, CALLBOARD_TEST_FILE_BUDGET_MS: '2000', RUNNER_OVERLAP_MS: '4000' }, 'full');
+    assert.equal(run.code, 0, `${own.join(' ')}\n${run.out}`);
+  }
 });

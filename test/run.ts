@@ -247,7 +247,6 @@ function watchBudgets(phase: number, list: string[], times: Map<string, number>)
     held: (f) => gate?.waiting().has(resolve(PROJECT, f)) ?? false,
   });
   const over: string[] = [];
-  const endings: Promise<void>[] = [];
   const look = () => {
     const procs = stopping ? null : processes();
     for (const x of procs ? w.step(procs, Date.now()) : []) {
@@ -337,8 +336,9 @@ const e2eFiles = all.filter(isE2e);
 // line or in NODE_OPTIONS (see the top of this file).
 const ordered = given.every((a) => a.files) && !inheritsTestOptions(process.env['NODE_OPTIONS']);
 // Where the times are kept: XDG_RUNTIME_DIR, or a directory of this user's own under the system temp directory. A run
-// with nowhere private to keep them keeps node --test too.
-const timesAt = ordered ? timesDir(process.env['XDG_RUNTIME_DIR']) : null;
+// with nowhere private to keep them keeps node --test too. Every run's budgets read them (test/file-budget.ts); only an
+// ordered run starts its files by them and records its own.
+const timesAt = timesDir(process.env['XDG_RUNTIME_DIR']);
 
 /**
  * The project's key in the times file (test/file-times.ts): its
@@ -460,6 +460,8 @@ process.once('exit', finish);
 let stopping = false;
 /** The files the run ended for outliving their budgets. */
 const overran: string[] = [];
+/** The shutdowns of those files: a run that is stopped waits for them too, as node --test may have ended before what a file ran. */
+const endings: Promise<void>[] = [];
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   // Kept installed: a signal that comes while the run stops changes nothing, and must neither end the runner before
   // its tests nor start a second stop, which would find node --test gone and wait for nothing.
@@ -468,7 +470,7 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     stopping = true;
     // Only this process may have been signalled (kill <pid>), and the tests
     // run in their own process group: stop them, wait, then sweep and release.
-    void stopTests(sig).then(() => {
+    void Promise.all([stopTests(sig), ...endings]).then(() => {
       finish();
       process.exit(130);
     });
@@ -518,7 +520,10 @@ const typesStart = Date.now();
 const types: Part = { code: QUICK ? await node([createRequire(import.meta.url).resolve('typescript/bin/tsc'), '--noEmit', '-p', PROJECT], env) : 0, ms: Date.now() - typesStart };
 if (stopping) await halt();
 // Unit and CLI files run in one node --test process, so the CLI files fill the slots beside the unit files' longest.
-const kept = timesAt ? { dir: timesAt, project: timesKey() } : null;
+const store = timesAt ? { dir: timesAt, project: timesKey() } : null;
+/** Each file's last time, for its budget. */
+const lastTimes = store ? readTimes(store.dir, store.project) : new Map<string, number>();
+const kept = ordered ? store : null;
 const first = await files([...unitFiles, ...cliFiles], UNIT, {}, kept);
 const unit = first.tier('unit', unitFiles);
 const cli = first.tier('cli', cliFiles);
@@ -576,7 +581,7 @@ async function files(list: string[], n: number, extra: NodeJS.ProcessEnv = {}, k
     : ['--test', `--test-concurrency=${n}`, ...reporters, ...argsFor(list)];
   const begin = Date.now();
   const running = node([...(gate?.args ?? []), ...how], { ...env, ...gate?.env, ...extra });
-  const endWatch = watchBudgets(active!.child.pid!, list, kept ? readTimes(kept.dir, kept.project) : new Map());
+  const endWatch = watchBudgets(active!.child.pid!, list, lastTimes);
   const exit = await running;
   const over = await endWatch();
   overran.push(...over);
