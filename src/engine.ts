@@ -354,7 +354,8 @@ function isPromptEvent(harness: string, event: string): boolean {
  * the same pass: Codex reports the prompt only when the turn ends, which is
  * also when the session turns idle. `at` is when it was reported, `times`
  * when each typed prompt in the report was typed: what a delegate announced,
- * typed, and released before now does not hold (claimOf).
+ * typed, and released before now does not hold (claimOf), nor does what was
+ * typed before the developer's own release.
  */
 function noteTypedPrompt(c: Ctx, name: string, at: string, launch: LaunchRow, event: string, session: string | null, times: string[]): void {
   const p = q.participant(c.db, launch.participant_id);
@@ -368,15 +369,15 @@ function noteTypedPrompt(c: Ctx, name: string, at: string, launch: LaunchRow, ev
   // Until the launch is confirmed its thread is not known, so any thread's typed prompt holds; confirm drops
   // a hold that came from another thread (otherThreadHold).
   if (p.harness_session && session && session !== p.harness_session) return;
-  // Typed before the developer released the session, or older than the hold in force.
+  // Reported before the session was released, or older than the hold in force.
   if (p.released_at && at <= p.released_at) return;
   if (p.typed_at && p.typed_at >= at) return;
   const typed = times.map((t) => ({ at: t, claim: claimOf(c.db, p, t) }));
-  const holding = typed.filter((x) => !x.claim?.released);
+  const holding = typed.filter((x) => !x.claim?.released && !(p.dev_released_at && x.at <= p.dev_released_at));
   if (!holding.length) {
-    const by = typed[0]!.claim!.agent;
+    const by = typed[0]!.claim?.agent;
     run(c.db, "UPDATE hook_events SET payload = json_set(payload, '$.released', 1) WHERE spool_name = ?", name);
-    logEvent(c.db, 'typed-released', `${p.agent_name} was typed into at ${times[0]} (${event}) by ${by}, who had already released it; delivery is not held`, { task: p.task_id, participant: p.id });
+    logEvent(c.db, 'typed-released', `${p.agent_name} was typed into at ${times[0]} (${event}) ${by ? `by ${by}, who had already released it` : 'before the developer released it'}; delivery is not held`, { task: p.task_id, participant: p.id });
     return;
   }
   // One report can carry a delegate's prompt and the developer's: the hold is then the developer's.
@@ -401,14 +402,15 @@ export function typedHold(db: DB, p: ParticipantRow): { at: string; event: strin
 
 /**
  * Clears a typed hold. Prompts reported before now, even ones not yet
- * ingested, no longer hold, nor does what delegates announced and typed
- * before now (only `agent`'s, when a delegate releases), however late it is
- * reported.
+ * ingested, no longer hold, nor does what was typed before now, however late
+ * it is reported: anyone's when the developer releases, and only what
+ * `agent` announced when that delegate does, so its release never covers the
+ * developer's typing.
  */
 export function releaseHold(db: DB, p: ParticipantRow, by = 'by the developer', agent?: string): { at: string; event: string } | null {
   const was = typedHold(db, p);
   const at = now();
-  run(db, 'UPDATE participants SET typed_at = NULL, typed_hook = NULL, hold_since = NULL, released_at = ? WHERE id = ?', at, p.id);
+  run(db, 'UPDATE participants SET typed_at = NULL, typed_hook = NULL, hold_since = NULL, released_at = ?, dev_released_at = COALESCE(?, dev_released_at) WHERE id = ?', at, agent ? null : at, p.id);
   endClaims(db, p.id, at, agent);
   logEvent(db, 'released', was ? `${p.agent_name} released ${by} (typed into at ${was.at})` : `${p.agent_name} released ${by} (no hold was in force)`, { task: p.task_id, participant: p.id });
   return was;
