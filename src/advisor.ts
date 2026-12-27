@@ -30,7 +30,7 @@ import { join, resolve, sep } from 'node:path';
 import { type DB, getSetting, logEvent, now, setSetting, tx } from './db.ts';
 import { nowMs } from './clock.ts';
 import { type HandoffRow, type LaunchRow, type ParticipantRow, type QuestionRow, type TaskRow, all, one, q, questionTask, run } from './store.ts';
-import { NOT_STARTED, deliverable, eventState, failUnstarted, sendHandoff, settleHandoffs, typedHold, type Ctx } from './engine.ts';
+import { GIVE_UP_AFTER_MS, NOT_STARTED, deliverable, eventState, sendHandoff, settleHandoffs, typedHold, type Ctx } from './engine.ts';
 import { launchParticipant, ensureExclude, repoRoot, resolveProfile, type StartResult } from './launch.ts';
 import { prefsFor, prefsForTask } from './prefs.ts';
 import { DEFAULT_ADVISOR_SESSIONS, DEFAULT_ADVISOR_STANDBY, valueOf } from './core/prefs.ts';
@@ -538,9 +538,6 @@ const POOL_FULL = 'waiting for a free advisor session';
 const UNSTARTED = "the advisor's session did not start, twice in a row";
 const heldUnstarted = (b: Pick<BriefingRow, 'status' | 'reason'>) => b.status === 'queued' && !!b.reason?.startsWith(UNSTARTED);
 
-/** How long a launch may go with no sign that it runs (no hook, and no record of its session) before the advisor gives it up. */
-export const GIVE_UP_AFTER_MS = 10 * 60_000;
-
 const unitKey = (u: Unit) => (u.kind === 'briefing' ? `B${u.b.id}` : u.kind === 'consult' ? `C${u.x.id}` : `K${u.k.id}`);
 const unitRow = (u: Unit) => (u.kind === 'briefing' ? u.b : u.kind === 'consult' ? u.x : u.k);
 
@@ -575,7 +572,6 @@ function waitingUnits(db: DB, client: string): Unit[] {
  */
 export function driveAdvisor(c: Ctx, client: string, skip: ReadonlySet<string> = new Set()): void {
   const db = c.db;
-  giveUpUnstarted(c, client);
   // A newer round's briefing takes the place of one that waits for the developer, whom skip and the PR-body prompt show only the latest.
   for (const b of all<BriefingRow>(db, "SELECT * FROM briefings WHERE client = ? AND status = 'queued' ORDER BY id", client).filter(heldUnstarted)) {
     const last = latestBriefing(db, b.task_id)!;
@@ -597,17 +593,6 @@ export function driveAdvisor(c: Ctx, client: string, skip: ReadonlySet<string> =
   refillStandby(c, client);
   driveMemory(c, client);
   deliverOwn(c, client);
-}
-
-/** Fails each of the workspace's launches still unconfirmed long after it started: each pass looked for a record of its session and found none. */
-function giveUpUnstarted(c: Ctx, client: string): void {
-  const mm = memoryMakerOf(c.db, client);
-  for (const p of [...advisorsOf(c.db, client), ...(mm ? [mm] : [])]) {
-    const launch = q.latestLaunch(c.db, p.id);
-    if (launch?.status !== 'unconfirmed') continue;
-    const at = launch.started_at ?? launch.requested_at;
-    if (nowMs() - Date.parse(at) > GIVE_UP_AFTER_MS) failUnstarted(c, launch, p, `no sign that it runs ${ago(at).replace(/ ago$/, '')} after it was launched`);
-  }
 }
 
 const notStarted = (l: LaunchRow | undefined) => l?.status === 'failed' && !!l.cause?.startsWith(NOT_STARTED);

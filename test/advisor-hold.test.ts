@@ -5,11 +5,13 @@
 // rows a pool of two sessions leaves, written directly.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { openDb, type DB } from '../src/db.ts';
 import { advisorHold, driveAdvisor, overdueWork } from '../src/advisor.ts';
 import { all, run } from '../src/store.ts';
-import type { Ctx } from '../src/engine.ts';
+import { agyTranscript } from '../src/adapters/harness.ts';
+import { reconcileLaunches, type Ctx } from '../src/engine.ts';
 import { tempDir } from './helpers.ts';
 
 const AT = '2026-12-01T10:00:00.000Z';
@@ -136,4 +138,48 @@ test('a memory-maker that did not start is tried again after ten minutes, not on
   failed(11);
   driveAdvisor(noSessions(db), 'acme');
   assert.equal(tries(), 1);
+});
+
+/** The pool's first session as an agy launch made 11 minutes ago, still open, whose hooks never ran; and the sessions Callboard killed. */
+function oldAgyLaunch(t: { after: (fn: () => void) => void }, status: string, transcript: boolean): { c: Ctx; launch: () => string; killed: string[] } {
+  const db = pool(t);
+  const profile = tempDir(t);
+  const at = new Date(Date.now() - 11 * 60_000).toISOString();
+  run(db, "UPDATE participants SET harness = 'agy', profile = ?, status = 'launching' WHERE id = 'advisor-acme.advisor'", profile);
+  run(db, 'UPDATE launches SET status = ?, requested_at = ?, started_at = ? WHERE id = 1', status, at, at);
+  if (transcript) {
+    const path = agyTranscript(profile, 'c-1');
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n[callboard launch L1]\nbrief\n</USER_REQUEST>' })}\n`);
+  }
+  const killed: string[] = [];
+  const adapter = {
+    inspect: (ref: string) => (ref === 'r1' && !killed.includes(ref) ? { tag: 't', launchId: 1, alive: true, exitStatus: null, screen: '', rawScreen: '' } : null),
+    status: () => null, screenLooksIdle: () => ({ idle: true, why: '' }), settledIdle: () => ({ idle: false, why: 'test', info: null }), kill: (ref: string) => killed.push(ref),
+  };
+  return { c: { db, adapter, out: () => {} } as unknown as Ctx, launch: () => all<{ status: string }>(db, 'SELECT status FROM launches WHERE id = 1')[0]!.status, killed };
+}
+
+test('an advisor launch first looked at after more than ten minutes, as when the watcher was paused, is confirmed when its session has a transcript', (t) => {
+  const { c, launch, killed } = oldAgyLaunch(t, 'started', true);
+  for (let i = 0; i < 2; i++) {
+    reconcileLaunches(c);
+    driveAdvisor(c, 'acme');
+  }
+  assert.deepEqual([launch(), killed], ['confirmed', []]);
+});
+
+test('work placed outside a pass, as advisor free places it, never gives up a launch: only a pass, which looks for its session first, does', (t) => {
+  const { c, launch, killed } = oldAgyLaunch(t, 'unconfirmed', true);
+  driveAdvisor(c, 'acme');
+  assert.deepEqual([launch(), killed], ['unconfirmed', []]);
+  reconcileLaunches(c);
+  assert.equal(launch(), 'confirmed');
+});
+
+test('an advisor launch with no sign that it runs after ten minutes is given up, and its session ended', (t) => {
+  const { c, launch, killed } = oldAgyLaunch(t, 'unconfirmed', false);
+  reconcileLaunches(c);
+  driveAdvisor(c, 'acme');
+  assert.deepEqual([launch(), killed], ['failed', ['r1']]);
 });

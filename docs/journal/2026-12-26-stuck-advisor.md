@@ -69,6 +69,10 @@ test waited.
   transcript: a working session may show the same words in a diff.
 - **Give up after ten minutes.** An advisor launch of any harness with no
   hook and no record of its session by then is failed the same way.
+  Reconciliation decides this, right after it looks for a record. At first
+  the advisor's own step decided it by time alone, so a working session could
+  be ended unlooked at: after a paused watcher, with a launch timeout of ten
+  minutes or more, or by `callboard advisor free` (found in review, round 1).
 - **One fresh session, then the developer.** The briefing goes back to the
   queue once. The second time in a row it stays queued but is not placed, so
   it holds no slot and other briefings go on. `advisor status` and

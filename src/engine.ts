@@ -980,8 +980,11 @@ function setLaunch(c: Ctx, launch: LaunchRow, p: ParticipantRow, status: string,
 /** How the cause of a launch whose harness never took its first turn starts: the advisor starts such a session again (src/advisor.ts). */
 export const NOT_STARTED = 'it did not start: ';
 
+/** How long an advisor's launch may go with no sign that it runs (no hook, and no record of its session) before a pass gives it up. */
+export const GIVE_UP_AFTER_MS = 10 * 60_000;
+
 /** Fails a launch that did not start, and ends its session, which is still open. */
-export function failUnstarted(c: Ctx, launch: LaunchRow, p: ParticipantRow, why: string): void {
+function failUnstarted(c: Ctx, launch: LaunchRow, p: ParticipantRow, why: string): void {
   setLaunch(c, launch, p, 'failed', `${NOT_STARTED}${why}`, 'failed');
   if (c.adapter.inspect(launch.adapter_ref)?.launchId === launch.id) c.adapter.kill(launch.adapter_ref);
 }
@@ -1056,6 +1059,8 @@ export function reconcileLaunches(c: Ctx): void {
       // Startup acknowledgment is overdue; reconcile with the harness's own records.
       const found = scanForSession(p, launch);
       if (found) confirm(c, launch, p, found.sessionId, `${found.how} (startup acknowledgment was missing)`, info.tag);
+      // Given up only here, right after looking: time alone, as after a paused watcher, says nothing of a session that runs.
+      else if (p.role === 'advisor' && age * 1000 > GIVE_UP_AFTER_MS) failUnstarted(c, launch, p, `no sign that it runs ${Math.round(age / 60)}m after it was launched`);
       continue;
     }
     if (age > timeout) {
