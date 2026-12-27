@@ -311,7 +311,11 @@ the prompt text. While the hold stands:
 
 `callboard release <participant>` clears the hold, and the next pass may
 deliver, subject to the other checks. A prompt the session reported before
-the release never holds, even if no pass had read its hook event yet.
+the release never holds, even if no pass had read its hook event yet. Nor
+does one typed before the developer's release and reported after it, where
+the harness's log says when: Claude Code's queue records when it was typed,
+Codex's rollout when the session took it. A message Codex takes after the
+release holds, though it was typed before.
 A hold belongs to the session that was typed into, so a relaunch of the role
 starts without one, and Codex events from another thread (such as its title
 generation) never hold.
