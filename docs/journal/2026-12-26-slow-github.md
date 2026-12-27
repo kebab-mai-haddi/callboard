@@ -26,7 +26,9 @@ Written before the implementation, after the reproduction.
   asks for a retry, whether the watcher or the call dies before, during, or
   after it. Refuted by a second `pr create` nobody asked for.
 - Recovery never overwrites text on GitHub that Callboard did not put or read
-  there before its write. Refuted by an edit made in between that is lost.
+  there just before its write. Refuted by the loss of an edit made before
+  that read. One made while the write's own request is on its way can be
+  lost, as on `main`: GitHub has no conditional edit.
 - No poll's data carries a time later than the poll's first call. Refuted by
   a `polled_at` after it.
 
