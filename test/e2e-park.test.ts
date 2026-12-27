@@ -622,6 +622,23 @@ test('a task closed while its author writes the park\'s note: once the note is i
   assert.doesNotMatch(e.cb('attention'), /close-left|signal-rejected/);
 });
 
+test('a task closed while being parked and then reopened starts fresh sessions that no park asks for a note or ends', async (t) => {
+  const e = setup(t);
+  const { task, prof, author } = await closedMidPark(e);
+  openGate(prof, 'noting');
+  await e.tickUntil('the close to finish', () => part(e, author.id).status === 'ended');
+  const asked = rows(e, "SELECT 1 FROM handoffs WHERE kind = 'park-note'").length;
+
+  e.cb('reopen', task);
+  e.cb('start', task);
+  await e.tickUntil('both fresh sessions idle', () => rows(e, "SELECT 1 FROM participants WHERE task_id = ? AND status = 'running' AND state = 'idle'", task).length === 2);
+  for (let i = 0; i < 2; i++) e.cb('tick');
+  assert.equal(rows(e, "SELECT 1 FROM handoffs WHERE kind = 'park-note'").length, asked, 'no fresh session is asked for a note');
+  assert.equal(e.sessions().length, 2, 'both fresh sessions run on');
+  assert.equal(taskRow(e, task).parked_at, null);
+  assert.doesNotMatch(e.cb('status'), /parked/);
+});
+
 test('a left session of a closed task that never ends its turn is listed as [close-left] once park-timeout has passed', async (t) => {
   const e = setup(t);
   const { task } = await closedMidPark(e);

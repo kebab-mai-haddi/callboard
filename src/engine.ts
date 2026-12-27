@@ -28,7 +28,7 @@ import { storeVersion } from './documents.ts';
 import { askAsDelegate } from './standing.ts';
 import { claimOf, endClaims, releaseCommand } from './delegate.ts';
 import { IDEA_NOTE_LIMIT, proposeIdea } from './ideas.ts';
-import { DOC_LIMIT, QUESTION_KINDS, isQuestionKind } from './core/document.ts';
+import { DOC_LIMIT, QUESTION_KINDS, closesWithNoPr, isQuestionKind } from './core/document.ts';
 import { latestConverged } from './core/codediff.ts';
 import { checkScope, docsBlocks, docsCtx, openChecks, recordChecked, recordObservedSkill, templateOfTask } from './docs.ts';
 import { docsReturnText } from './core/docs.ts';
@@ -50,7 +50,7 @@ import { ingestWriterClose, ingestWriterMemory, ingestWriterTask, launchOf, note
 import { DEFERRED, PARK_NOTE, deferring, parkPass } from './park.ts';
 import { ingestMessage, sendMessageHandoffs, settleMessages } from './message.ts';
 import { runOfTask, scheduledCtx, schedulePass } from './schedule.ts';
-import { closeMerged, exitTyped, finishLeftCloses } from './close.ts';
+import { closeAnswered, closeMerged, exitTyped, finishLeftCloses } from './close.ts';
 import {
   ADVISOR_KINDS, advise, briefingGate, ensureAdvisorHandoffs, ingestAdvisorAnswer, ingestAdvisorAsk, ingestBriefing, ingestChecked, ingestDecline, ingestMemory, ingestPropose, ingestReply,
 } from './advisor.ts';
@@ -1534,7 +1534,18 @@ export function ensureAnswerHandoffs(c: Ctx, task: TaskRow, rounds: Round[]): vo
   const answered = all<{ id: number; raised_by: string | null; text: string; answer: string; kind: string | null; approved_doc: number | null }>(c.db,
     "SELECT id, raised_by, text, answer, kind, approved_doc FROM questions WHERE task_id = ? AND status = 'answered' AND answered_via = 'callboard'", task.id);
   for (const qn of answered) {
+    // "close it" is Callboard's to carry out (closeAnswered), never the author's work.
     const key = `answer:Q${qn.id}`;
+    if (qn.kind === 'no-pr' && closesWithNoPr(qn.answer)) {
+      // One an older Callboard queued is cancelled before deliverPending can send it.
+      const old = one<{ id: number; to_participant: string }>(c.db, "SELECT id, to_participant FROM handoffs WHERE task_id = ? AND trigger_key = ? AND status IN ('pending', 'uncertain')", task.id, key);
+      if (old) {
+        const why = 'superseded: "close it" is Callboard\'s to carry out, not work for the author';
+        run(c.db, "UPDATE handoffs SET status = 'cancelled', hold_reason = ? WHERE id = ?", why, old.id);
+        logEvent(c.db, 'handoff-cancelled', `H${old.id} answer: ${why}`, { task: task.id, participant: old.to_participant });
+      }
+      continue;
+    }
     if (one(c.db, 'SELECT 1 FROM handoffs WHERE task_id = ? AND trigger_key = ?', task.id, key)) continue;
     const target = qn.raised_by ? q.participant(c.db, qn.raised_by) : undefined;
     if (!target) continue; // External asker: the developer replies in that terminal.
@@ -2030,7 +2041,8 @@ function pass(c: Ctx): void {
   // Messages on their way: delivered once their handoffs went (a receipt this pass confirmed counts), not delivered
   // when their targets' tasks closed; each sender is told, by a handoff the next pass sends.
   settleMessages(c);
-  // Merged tasks: one whose PR merged closes once nothing waits on it. Left
+  // Answered closes: a task the developer answered "close it" about closes once
+  // nothing blocks it. Merged tasks: one whose PR merged closes once nothing waits on it. Left
   // closes: a close that left sessions running finishes once they have exited.
   // Schedules: a due time queues its run's task, and an auto-merge run's PR
   // merges once it may. Memory: a launch that waits starts once memory is available; a laned
@@ -2041,7 +2053,7 @@ function pass(c: Ctx): void {
   // each read to its end first; background work reads the CPU
   // time of idle sessions' commands, so a view can tell one that makes
   // progress from one that has stopped. None stops the pass.
-  for (const [what, step] of [['merged tasks', () => closeMerged(c)], ['left closes', () => finishLeftCloses(c)], ['schedules', () => schedulePass(c)], ['advisor', () => advise(c)], ['writer', () => writers(c)], ['digest', () => settleDigests(c)], ['waiting launches', () => startWaiting(c)], ['memory', () => trackMemory(c.db)], ['lane scratch', () => releaseScratch(c)], ['sweep', () => sweep(c)], ['usage', () => collectUsage(c)], ['session logs', () => sessionLogsStep(c)], ['background work', () => trackBackground(c)]] as const) {
+  for (const [what, step] of [['answered closes', () => closeAnswered(c)], ['merged tasks', () => closeMerged(c)], ['left closes', () => finishLeftCloses(c)], ['schedules', () => schedulePass(c)], ['advisor', () => advise(c)], ['writer', () => writers(c)], ['digest', () => settleDigests(c)], ['waiting launches', () => startWaiting(c)], ['memory', () => trackMemory(c.db)], ['lane scratch', () => releaseScratch(c)], ['sweep', () => sweep(c)], ['usage', () => collectUsage(c)], ['session logs', () => sessionLogsStep(c)], ['background work', () => trackBackground(c)]] as const) {
     try {
       step();
     } catch (e) {
