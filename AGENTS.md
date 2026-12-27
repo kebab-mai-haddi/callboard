@@ -40,7 +40,21 @@ text. Change it here, not in a harness-specific copy.
   `$XDG_RUNTIME_DIR/callboard-test-runs.log`). `callboard tests` lists the
   runs in progress and waiting, with each one's task and why it waits, and
   `callboard tests first <task>|<pid>` moves one to the head of the queue.
-  It runs unit and CLI files
+  To stop `npm test` or `npm run check:quick`, press Ctrl-C once. Without
+  a terminal, find the runner PID with `callboard tests` outside a lane.
+  In a lane that command is unavailable. For a run you started there,
+  use `pgrep -af 'test/run.ts'` in the same session to find the Node
+  runner. For any other run in a lane, ask the developer. Confirm the run
+  is yours (`docs/guide/waiting.md`, step 5) before issuing `kill <pid>` once.
+  Allow about 25 seconds for the tests to stop, then time for cleanup.
+  During shutdown the runner ignores further SIGINT and SIGTERM while it
+  waits for tests to stop. It then sweeps its directory, releases any
+  admission and removes its listing (quick checks appear outside the queue).
+  Killing the runner outright (SIGKILL) frees its queue place but skips
+  cleanup. Tests can keep running and the directory can remain for a
+  later run to sweep. Step 5 also explains how to identify surviving
+  tests with `pgrep -af 'node.*test'` before signaling them.
+  The runner executes unit and CLI files
   together, eight at once (`CALLBOARD_TEST_UNIT_CONCURRENCY`), the
   longest first by the times they took when they last passed (a file
   with no time first; a run that passes `node --test` options of its own
