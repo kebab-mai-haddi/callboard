@@ -130,10 +130,7 @@ test('the notify timeout also stops processes the command left running after its
   assert.equal(r.status, 0);
   assert.ok(r.ms >= 500, `runner waited for the leftover child (${r.ms}ms)`);
   const pid = Number(readFileSync(pidFile, 'utf8'));
-  t.after(() => {
-    if (alive(pid)) process.kill(pid, 'SIGKILL');
-  });
-  // Signalled before the runner exited, it may take a moment more to end. Left alone, it would outlast the wait.
+  // Signalled before the runner exited, it may take a moment more to end. Left alone, it would outlast the wait. Should an assertion here fail, setup's cleanup ends it with the home's other processes.
   await waitFor(`background child ${pid} killed`, () => !alive(pid), { env: e });
   assert.equal(rows(e, "SELECT 1 FROM events WHERE kind = 'notify-failed' AND detail LIKE 'converged:x:1: notify-command timed out after 0.5s%'").length, 1);
 
