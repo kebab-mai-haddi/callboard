@@ -95,6 +95,7 @@ export function ingestSpool(c: Ctx): void {
       else if (kind === 'handoff-note') ingestNote(c, data);
       else if (kind === 'pr') ingestPr(c, data);
       else if (kind === 'idea') ingestIdea(c, data);
+      else if (kind === 'notify-failed' && lane === undefined) ingestNotifyFailed(c, data);
       else if (kind === 'advisor-ask') ingestAdvisorAsk(c, data);
       else if (kind === 'advisor-answer') ingestAdvisorAnswer(c, data);
       else if (kind === 'briefing') ingestBriefing(c, data);
@@ -112,6 +113,14 @@ export function ingestSpool(c: Ctx): void {
     }
     removeSpool(name);
   }
+}
+
+/** A push that failed, from its background runner, which could not record it itself (src/notify.ts). */
+function ingestNotifyFailed(c: Ctx, d: Record<string, unknown>): void {
+  const task = typeof d['task'] === 'string' && q.task(c.db, d['task']) ? d['task'] : null;
+  const exit = d['exit'] === undefined ? '' : ` (exit status ${String(d['exit'])}), so whether the push arrived is not known`;
+  const unrecorded = d['unrecorded'] === undefined ? '' : `; the runner could not record it then: ${String(d['unrecorded'])}`;
+  logEvent(c.db, 'notify-failed', `${String(d['key'] ?? '')}: ${String(d['why'] ?? '')}${exit} (at ${String(d['at'] ?? '?')}${unrecorded})`, { task });
 }
 
 /** Signals that name a task: a session sends them only for its own. */
