@@ -1,0 +1,346 @@
+// Calls to GitHub made while holding the tick lock. A pass delivers every
+// workspace's work, so it may not wait on GitHub for long: each call runs as
+// a child of its own, detached, and the holder waits for it only while its
+// budget lasts (GITHUB_WAIT_MS for all its calls together). An answer that
+// comes later is read by a later pass, from files the child leaves.
+//
+// A call is a row in github_calls, committed before its child starts, and a
+// directory, <home>/github/<id>/: pid, out, err, and, last, status, moved
+// into place whole. So a watcher that dies mid-call loses nothing: the child
+// goes on, and the next watcher reads its answer.
+//
+// A read not yet answered throws GithubPending. A step of several reads
+// (githubStep) runs again from its top in a later pass, and is given the
+// answers already in. Code that turns a failed read into a default must let
+// GithubPending through (letPending): "not answered yet" is no answer.
+//
+// A write is settled by the step that asked for it (publish.ts,
+// briefingpost.ts, schedule.ts), by what its row says it was for. A task has
+// at most one at a time.
+//
+// Outside githubBudget (a command that holds no lock), a read runs as an
+// ordinary synchronous call, and a write is waited for.
+import { type ChildProcess, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { type DB, now, tx } from './db.ts';
+import { insideTestRoot, nowMs } from './clock.ts';
+import { callboardHome } from './paths.ts';
+import { execFileSync } from './spawn.ts';
+import { progress } from './ticklock.ts';
+import { all, one, run } from './store.ts';
+
+/** How long one hold of the tick lock waits for GitHub, for all its calls together. */
+const GITHUB_WAIT_MS = 3000;
+/** The most reads in flight at once. */
+const READS_AT_ONCE = 8;
+/** How long a call may take before a pass ends it. */
+export const READ_LIMIT_MS = 60_000;
+export const WRITE_LIMIT_MS = 120_000;
+/** A call with no pid on file this long after it was recorded never started: its pass died first. */
+const START_MS = 10_000;
+/** An answer nothing took in this long belongs to a step that will not run again. */
+const UNREAD_MS = 60 * 60_000;
+
+/** A read GitHub has not answered yet: whatever needs it goes on in a later pass. */
+export class GithubPending extends Error {
+  constructor(what: string) {
+    super(`GitHub has not answered yet: ${what}`);
+    this.name = 'GithubPending';
+  }
+}
+
+/** For a catch that falls back to a default when a read fails: an unanswered one is not a failure. */
+export function letPending(e: unknown): void {
+  if (e instanceof GithubPending) throw e;
+}
+
+export type WriteStep = 'push' | 'open' | 'body' | 'comment' | 'merge';
+
+export interface CallRow {
+  id: number;
+  key: string;
+  task_id: string | null;
+  /** What a write does; null for a read. */
+  step: WriteStep | null;
+  /** What it is, in words: "polling PR #12". */
+  what: string;
+  /** What a write was for, as its step recorded it. */
+  ctx_json: string | null;
+  started_at: string;
+}
+
+/**
+ * How a call ended: with an exit status; ended by Callboard at its limit; or
+ * gone, its process ended without leaving a status.
+ */
+export interface Ended {
+  how: 'exited' | 'limit' | 'gone';
+  code: number | null;
+  out: string;
+  err: string;
+}
+
+interface Budget {
+  db: DB;
+  /** What is left of the wait, in milliseconds of real time. */
+  left: number;
+  step: { key: string; what: string; task: string | null } | null;
+}
+
+let budget: Budget | null = null;
+
+function waitBudget(): number {
+  const set = process.env['CALLBOARD_GITHUB_WAIT_MS'];
+  return set && insideTestRoot(callboardHome()) ? Number(set) : GITHUB_WAIT_MS;
+}
+
+/** Runs fn, which holds the tick lock, with one budget for every wait on GitHub in it. */
+export function githubBudget<T>(db: DB, fn: () => T): T {
+  if (budget) return fn();
+  budget = { db, left: waitBudget(), step: null };
+  try {
+    sweepCalls(db);
+    return fn();
+  } finally {
+    budget = null;
+  }
+}
+
+/**
+ * Runs a step whose reads belong together: until it ends, its answers are
+ * kept, so that when one is not in yet, the step can run again from its top
+ * in a later pass. Outside a budget it just runs.
+ */
+export function githubStep<T>(key: string, o: { what: string; task?: string }, fn: () => T): T {
+  const b = budget;
+  if (!b) return fn();
+  const before = b.step;
+  b.step = { key, what: o.what, task: o.task ?? null };
+  const clear = () => {
+    for (const r of all<CallRow>(b.db, 'SELECT * FROM github_calls WHERE step IS NULL AND substr(key, 1, ?) = ?', key.length + 1, `${key}|`)) dropCall(b.db, r);
+  };
+  try {
+    const v = fn();
+    clear();
+    return v;
+  } catch (e) {
+    if (!(e instanceof GithubPending)) clear();
+    throw e;
+  } finally {
+    b.step = before;
+  }
+}
+
+const dirOf = (id: number) => join(callboardHome(), 'github', String(id));
+
+/** Forgets a call and its files. */
+export function dropCall(db: DB, r: CallRow): void {
+  run(db, 'DELETE FROM github_calls WHERE id = ?', r.id);
+  rmSync(dirOf(r.id), { recursive: true, force: true });
+}
+
+const text = (path: string) => {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return '';
+  }
+};
+
+/** The pid the call's process wrote as it started, or 0 before it has. */
+const pidOf = (id: number) => Number(text(join(dirOf(id), 'pid')).trim()) || 0;
+
+/** Whether pid is a live process started for this call's directory, and not a later one given its number. */
+function runs(id: number, pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  return !existsSync('/proc/self/cmdline') || text(`/proc/${pid}/cmdline`).split('\0').includes(dirOf(id));
+}
+
+function exited(id: number): Ended | null {
+  const status = text(join(dirOf(id), 'status')).trim();
+  return status === '' ? null : { how: 'exited', code: Number(status), out: text(join(dirOf(id), 'out')), err: text(join(dirOf(id), 'err')) };
+}
+
+/** How the call ended, or null while it runs. One past its limit is ended here. */
+export function endOf(r: CallRow): Ended | null {
+  const done = exited(r.id);
+  if (done) return done;
+  const age = nowMs() - Date.parse(r.started_at);
+  // Read once: written between two looks, it would name a call that has just started as one that is gone.
+  const pid = pidOf(r.id);
+  const partly = (how: 'limit' | 'gone'): Ended => exited(r.id) ?? { how, code: null, out: text(join(dirOf(r.id), 'out')), err: text(join(dirOf(r.id), 'err')) };
+  if (!pid) return age >= START_MS || age < 0 ? partly('gone') : null;
+  if (!runs(r.id, pid)) return partly('gone');
+  if (age < (r.step ? WRITE_LIMIT_MS : READ_LIMIT_MS)) return null;
+  try {
+    // Its group: the wrapper leads one, with gh or git in it.
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    /* it has just ended */
+  }
+  return partly('limit');
+}
+
+/** Ends reads past their limit, and forgets answers no step came back for. */
+function sweepCalls(db: DB): void {
+  for (const r of all<CallRow>(db, 'SELECT * FROM github_calls WHERE step IS NULL')) {
+    if (endOf(r) && nowMs() - Date.parse(r.started_at) > UNREAD_MS) dropCall(db, r);
+  }
+}
+
+/** Writes its pid, runs the command given after its directory, and leaves the status last, whole. */
+const WRAPPER = 'echo $$ >"$0/pid"; "$@" >"$0/out" 2>"$0/err" </dev/null; echo $? >"$0/status.tmp"; mv "$0/status.tmp" "$0/status"';
+
+interface Command {
+  file: string;
+  args: string[];
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+function record(db: DB, r: Omit<CallRow, 'id' | 'started_at'>): CallRow {
+  const id = run(db, 'INSERT INTO github_calls (key, task_id, step, what, ctx_json, started_at) VALUES (?, ?, ?, ?, ?, ?)', r.key, r.task_id, r.step, r.what, r.ctx_json, now()).lastId;
+  // A directory here is a call's from before the database was replaced.
+  rmSync(dirOf(id), { recursive: true, force: true });
+  mkdirSync(dirOf(id), { recursive: true, mode: 0o700 });
+  return one<CallRow>(db, 'SELECT * FROM github_calls WHERE id = ?', id)!;
+}
+
+function start(r: CallRow, c: Command): void {
+  const child: ChildProcess = spawn('/bin/sh', ['-c', WRAPPER, dirOf(r.id), c.file, ...c.args], { cwd: c.cwd, env: c.env ?? process.env, detached: true, stdio: 'ignore' });
+  // No process (its directory is gone, say): its status says so, as a shell's would.
+  child.on('error', () => {});
+  if (child.pid === undefined) {
+    writeFileSync(join(dirOf(r.id), 'err'), `could not start ${c.file}${c.cwd ? ` in ${c.cwd}` : ''}\n`);
+    writeFileSync(join(dirOf(r.id), 'status'), '126\n');
+  }
+  child.unref();
+}
+
+const cell = new Int32Array(new SharedArrayBuffer(4));
+
+/** Waits, in real time and within the budget, for a call this holder of the lock just started. */
+function awaitCall(r: CallRow): Ended | null {
+  const began = performance.now();
+  const most = budget ? Math.max(0, budget.left) : Infinity;
+  if (most > 0) progress('waiting for GitHub', r.what);
+  try {
+    for (let pause = 2; ; pause = Math.min(pause * 1.5, 50)) {
+      const end = endOf(r);
+      const left = most - (performance.now() - began);
+      if (end || left <= 0) return end;
+      Atomics.wait(cell, 0, 0, Math.min(pause, left));
+    }
+  } finally {
+    if (budget) budget.left -= performance.now() - began;
+  }
+}
+
+/** The first line a command printed about its failure. */
+export const firstLine = (s: string) => s.split('\n').map((l) => l.trim()).find(Boolean);
+
+function limitText(file: string, ms: number): string {
+  return `${file} did not answer in ${ms / 1000} seconds`;
+}
+
+/**
+ * Runs a read-only gh or git command and returns its output; throws with the
+ * command's own first line of error, or GithubPending when a holder of the
+ * tick lock has waited long enough.
+ */
+export function githubRead(c: Command & { limitMs?: number }): string {
+  if (!budget) return readNow(c);
+  const { db, step } = budget;
+  const what = step?.what ?? `${c.file} ${c.args.slice(0, 2).join(' ')}`;
+  const key = `${step?.key ?? 'call'}|${createHash('sha256').update(JSON.stringify([c.file, c.args, c.cwd ?? ''])).digest('hex').slice(0, 24)}`;
+  let r = one<CallRow>(db, 'SELECT * FROM github_calls WHERE key = ?', key);
+  let end = r ? endOf(r) : null;
+  if (!r) {
+    const running = all<CallRow>(db, 'SELECT * FROM github_calls WHERE step IS NULL').filter((x) => !endOf(x)).length;
+    if (running >= READS_AT_ONCE) throw new GithubPending(what);
+    r = record(db, { key, task_id: step?.task ?? null, step: null, what, ctx_json: null });
+    start(r, c);
+    end = awaitCall(r);
+  }
+  if (!end) throw new GithubPending(what);
+  // A step keeps its answers until it ends; a call of its own is done with.
+  if (!step) dropCall(db, r);
+  if (end.code === 0) return end.out;
+  if (end.code === 127) throw new Error(`${c.file} is not installed or not on PATH`);
+  if (end.how === 'limit') throw new Error(limitText(c.file, READ_LIMIT_MS));
+  if (end.how === 'gone') throw new Error(`${c.file} ended before it answered`);
+  throw new Error(firstLine(end.err) ?? `${c.file} exited with status ${end.code}`);
+}
+
+function readNow(c: Command & { limitMs?: number }): string {
+  try {
+    return execFileSync(c.file, c.args, { cwd: c.cwd, env: c.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: c.limitMs ?? 20_000 });
+  } catch (e) {
+    const err = e as { code?: string; stderr?: string; message: string };
+    if (err.code === 'ENOENT') throw new Error(`${c.file} is not installed or not on PATH`);
+    throw new Error(firstLine(err.stderr ?? '') ?? err.message.split('\n')[0] ?? `${c.file} failed`);
+  }
+}
+
+/** The task's write that is not settled yet, or undefined: until it is, nothing else is published for the task. */
+export function writeOf(db: DB, taskId: string): CallRow | undefined {
+  return one<CallRow>(db, 'SELECT * FROM github_calls WHERE step IS NOT NULL AND task_id = ?', taskId);
+}
+
+/**
+ * Starts a task's write and waits for it within the budget. ctx is what it
+ * is for, which settles it whenever its answer comes, and whatever the task
+ * wants by then. files are put in its directory, for its command to read.
+ */
+export function startWrite(db: DB, w: { task: string; step: WriteStep; what: string; ctx: unknown; command: (dir: string) => Command; files?: Record<string, string> }): void {
+  const r = record(db, { key: `write|${w.task}`, task_id: w.task, step: w.step, what: w.what, ctx_json: JSON.stringify(w.ctx) });
+  for (const [name, body] of Object.entries(w.files ?? {})) writeFileSync(join(dirOf(r.id), name), body);
+  start(r, w.command(dirOf(r.id)));
+  awaitCall(r);
+}
+
+/** A file the write's child left, or null. */
+export function writeFile(r: CallRow, name: string): string | null {
+  const path = join(dirOf(r.id), name);
+  return existsSync(path) ? readFileSync(path, 'utf8') : null;
+}
+
+/**
+ * Settles the writes of these steps that ended, of one task or of every
+ * task, open or closed. settle records the outcome; the call is forgotten in
+ * the same transaction (finish). One whose settling waits on a read is
+ * settled in a later pass.
+ */
+export function settleWrites(db: DB, steps: readonly WriteStep[], taskId: string | null, settle: (r: CallRow, end: Ended, finish: (fn: () => void) => void) => void): void {
+  for (const r of all<CallRow>(db, 'SELECT * FROM github_calls WHERE step IS NOT NULL AND (? IS NULL OR task_id = ?) ORDER BY id', taskId, taskId)) {
+    if (!steps.includes(r.step!)) continue;
+    const end = endOf(r);
+    if (!end) continue;
+    const finish = (fn: () => void) => {
+      tx(db, () => {
+        fn();
+        run(db, 'DELETE FROM github_calls WHERE id = ?', r.id);
+      });
+      rmSync(dirOf(r.id), { recursive: true, force: true });
+    };
+    try {
+      githubStep(`settle:${r.id}`, { what: r.what, task: r.task_id ?? undefined }, () => settle(r, end, finish));
+    } catch (e) {
+      if (!(e instanceof GithubPending)) throw e;
+    }
+  }
+}
+
+/** Why a write that did not end well failed, in gh's or git's own words where it left any. */
+export function writeError(file: string, end: Ended): string {
+  if (end.how === 'limit') return limitText(file, WRITE_LIMIT_MS);
+  if (end.how === 'gone') return `${file} ended before it answered, so whether GitHub took it is not known`;
+  if (end.code === 127) return `${file} is not installed or not on PATH`;
+  return firstLine(end.err) ?? `${file} exited with status ${end.code}`;
+}

@@ -5,7 +5,7 @@ import { execFileSync } from './spawn.ts';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { inside } from './paths.ts';
-import { type DB, getSetting, logEvent, now, tx } from './db.ts';
+import { type DB, getSetting, logEvent, now, setSetting, tx } from './db.ts';
 import { nowMs } from './clock.ts';
 import { readSpool, removeSpool } from './spool.ts';
 import { laneDirName } from './core/lanes.ts';
@@ -37,8 +37,10 @@ import { placesOf, redact } from './core/privacy.ts';
 import { failingChecks, parsePrUrl, watchPrs } from './prwatch.ts';
 import { hasCommits, journalState, keepsJournal, prBodyPath, rangeDiff } from './followup.ts';
 import { remoteOf } from './derive.ts';
-import { publishPass } from './publish.ts';
-import { postBriefings } from './briefingpost.ts';
+import { publishPass, settlePublishes } from './publish.ts';
+import { postBriefings, settlePosts } from './briefingpost.ts';
+import { GithubPending, githubBudget, githubStep } from './github.ts';
+import { progress } from './ticklock.ts';
 import { settleDigests } from './digest.ts';
 import { checkCommandAt, taskCheckCommand } from './check.ts';
 import { standingWords } from './core/check.ts';
@@ -449,6 +451,30 @@ function hasAuthor(db: DB, taskId: string): boolean {
   return !!one(db, "SELECT 1 FROM participants WHERE task_id = ? AND role = 'author'", taskId);
 }
 
+/** The setting that names a submitted commit whose private-name check still waits for GitHub. */
+const CHECK_OWED = 'private-check-owed:';
+
+/** Makes the private-name check a submission could not wait for. */
+function checkOwed(c: Ctx, task: TaskRow): void {
+  const commit = getSetting(c.db, `${CHECK_OWED}${task.id}`, '');
+  if (!commit) return;
+  whenAnswered(() => {
+    checkCommit(c.db, task, commit);
+    run(c.db, 'DELETE FROM settings WHERE key = ?', `${CHECK_OWED}${task.id}`);
+  });
+}
+
+/** Runs a step that may need GitHub; false when GitHub has not answered yet, so a later pass runs it again. */
+function whenAnswered(fn: () => void): boolean {
+  try {
+    fn();
+    return true;
+  } catch (e) {
+    if (e instanceof GithubPending) return false;
+    throw e;
+  }
+}
+
 function ingestSubmit(c: Ctx, name: string, d: Record<string, unknown>): void {
   const task = q.task(c.db, String(d['task'] ?? ''));
   if (!task) throw new Error(`submit names unknown task "${d['task']}"`);
@@ -512,7 +538,9 @@ function ingestSubmit(c: Ctx, name: string, d: Record<string, unknown>): void {
   try {
     checkCommit(c.db, task, commit);
   } catch (e) {
-    logEvent(c.db, 'error', `private-name check of ${commit.slice(0, 10)}: ${(e as Error).message}`, { task: task.id });
+    // GitHub has not said yet whether the repository is public: a later pass checks it (checkOwed).
+    if (e instanceof GithubPending) setSetting(c.db, `${CHECK_OWED}${task.id}`, commit);
+    else logEvent(c.db, 'error', `private-name check of ${commit.slice(0, 10)}: ${(e as Error).message}`, { task: task.id });
   }
   c.out(`submission S${r.lastId} recorded for ${task.id}${warning ? ` (${warning})` : ''}`);
   // The tracked worktrees are read-only: a session that changed one is listed as [docs-scope].
@@ -1872,7 +1900,7 @@ export function setHold(c: Ctx, h: HandoffRow, why: string | null): void {
   if (why) logEvent(c.db, 'handoff-held', `H${h.id} held: ${why}`, { task: h.task_id, participant: h.to_participant });
 }
 
-function deliverPending(c: Ctx, task: TaskRow, p: Prediction, followUps: Set<string>): void {
+function deliverPending(c: Ctx, task: TaskRow, p: Prediction, followUps: Set<string> | null): void {
   // Answers first: a prompt that waited on a session's question is made in the pass that takes in the answer, before the answer's handoff is.
   const pending = all<HandoffRow>(c.db, "SELECT * FROM handoffs WHERE task_id = ? AND status = 'pending' ORDER BY kind = 'answer' DESC, id", task.id);
   const openQ = q.openQuestions(c.db, task.id);
@@ -1887,10 +1915,11 @@ function deliverPending(c: Ctx, task: TaskRow, p: Prediction, followUps: Set<str
   for (const h of pending) {
     // A park's own requests are its pass's to send; a message's, sendMessageHandoffs'.
     if (h.kind === PARK_NOTE || P.MESSAGE_KINDS.has(h.kind)) continue;
+    if (!followUps && FOLLOW_UPS.has(h.kind)) continue;
     // A pending review handoff that the thread has moved past is obsolete.
     const current = isTurn(p) ? p.trigger : null;
     // The advisor's questions and answers are not turns of the review: ensureAdvisorHandoffs cancels them.
-    if (ADVISOR_KINDS.has(h.kind) ? false : FOLLOW_UPS.has(h.kind) ? !followUps.has(h.trigger_key) : h.kind !== 'answer' && h.trigger_key !== current) {
+    if (ADVISOR_KINDS.has(h.kind) ? false : FOLLOW_UPS.has(h.kind) ? !followUps!.has(h.trigger_key) : h.kind !== 'answer' && h.trigger_key !== current) {
       if (openQ.length > 0 && p.next === 'waiting-on-yao' && p.why === 'question') {
         setHold(c, h, `paused: question Q${openQ[0]!.id} is waiting on Yao`);
         continue;
@@ -1973,9 +2002,11 @@ export function processTask(c: Ctx, task: TaskRow, delivery: boolean): void {
   if (!snap.solo) {
     settleQuestions(c, task, snap);
     // The developer's approval of a PR body is what publishes, with delivery on or off and whatever its sessions are doing.
-    publishPass(c, task, snap.converged?.commit ?? null);
+    // Neither waits for GitHub beyond the pass's budget, and what follows waits for neither.
+    checkOwed(c, task);
+    whenAnswered(() => githubStep(`publish:${task.id}`, { what: `publishing ${task.id}`, task: task.id }, () => publishPass(c, task, snap.converged?.commit ?? null)));
     // The advisor's briefing goes on the PR Callboard opened, as a comment.
-    postBriefings(c, task);
+    whenAnswered(() => githubStep(`post:${task.id}`, { what: `posting the briefing of ${task.id}`, task: task.id }, () => postBriefings(c, task)));
   }
   // A docs task's checks run here, in the pass, so the views find them cached.
   if (templateOfTask(c.db, task)) openChecks(c.db, task, snap.rounds);
@@ -1990,7 +2021,11 @@ export function processTask(c: Ctx, task: TaskRow, delivery: boolean): void {
     return;
   }
   ensureHandoff(c, task, snap.prediction, snap.rounds);
-  const followUps = ensureFollowUps(c, task, snap);
+  // Null while GitHub has not answered: the follow-ups made before stay as they are.
+  let followUps: Set<string> | null = null;
+  whenAnswered(() => {
+    followUps = ensureFollowUps(c, task, snap);
+  });
   ensureAnswerHandoffs(c, task, snap.rounds);
   ensureAdvisorHandoffs(c, task, lastRoundNumber(snap.rounds));
   deliverPending(c, task, snap.prediction, followUps);
@@ -2000,14 +2035,19 @@ export function processTask(c: Ctx, task: TaskRow, delivery: boolean): void {
 
 /** One watcher pass: each thread is read at most once in it (threadPass), however many steps ask for it. */
 export function tick(c: Ctx): void {
-  threadPass(() => pass(c));
+  githubBudget(c.db, () => threadPass(() => pass(c)));
 }
 
 function pass(c: Ctx): void {
+  progress('taking in what sessions reported');
   ingestSpool(c);
+  progress('looking at the sessions');
   reconcileLaunches(c);
   refreshParticipants(c);
   try {
+    // First what an earlier pass asked of GitHub, for closed tasks too: a PR it opened is recorded before it is polled.
+    settlePublishes(c);
+    settlePosts(c);
     watchPrs(c);
   } catch (e) {
     logEvent(c.db, 'error', `pull requests: ${(e as Error).message}`);
@@ -2016,6 +2056,7 @@ function pass(c: Ctx): void {
   for (const ini of all<{ id: string; delivery: number }>(c.db, "SELECT id, delivery FROM initiatives WHERE lifecycle = 'active' ORDER BY created_at")) {
     for (const task of q.tasksOf(c.db, ini.id)) {
       if (task.closed_at) continue; // callboard close: no predictions, handoffs, or derive proposals.
+      progress('working on a task', task.id);
       try {
         // Parking first: a park that ends the sessions now, or a task found lost, defers this pass's handoffs.
         // Park is the developer's explicit step, as close is, so it types its requests and /exit with delivery off too.
@@ -2042,6 +2083,7 @@ function pass(c: Ctx): void {
   // time of idle sessions' commands, so a view can tell one that makes
   // progress from one that has stopped. None stops the pass.
   for (const [what, step] of [['merged tasks', () => closeMerged(c)], ['left closes', () => finishLeftCloses(c)], ['schedules', () => schedulePass(c)], ['advisor', () => advise(c)], ['writer', () => writers(c)], ['digest', () => settleDigests(c)], ['waiting launches', () => startWaiting(c)], ['memory', () => trackMemory(c.db)], ['lane scratch', () => releaseScratch(c)], ['sweep', () => sweep(c)], ['usage', () => collectUsage(c)], ['session logs', () => sessionLogsStep(c)], ['background work', () => trackBackground(c)]] as const) {
+    progress(`doing its housekeeping (${what})`);
     try {
       step();
     } catch (e) {

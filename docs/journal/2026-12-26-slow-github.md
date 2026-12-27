@@ -46,7 +46,7 @@ Every call to GitHub a pass makes. From the code, at `255f9c7`:
 | Comment list, `gh pr comment` | `src/briefingpost.ts` | 20 s each | read, write |
 | `gh pr merge` of a scheduled run | `src/schedule.ts` | 20 s | write |
 | `git fetch` of the base before a new branch | `branchStart` in `src/launch.ts` | 60 s | read |
-| `git ls-remote` for a scheduled run's branch name | `branchUse` in `src/tasks.ts` | none | read |
+| `git ls-remote` for a scheduled run's branch name | `branchUse` in `src/tasks.ts` | 15 s | read |
 
 `park`, `close`, `resume`, and their kin take the tick lock to bring
 sessions up to date (`freshenSessions` in `src/cli.ts`). That takes in the
@@ -314,11 +314,30 @@ touches the engine and the schema, so it needs the full check.
 
 ## Outcome
 
-Open: the plan is in review. Round 1 found that recovery could open a second
-PR, take over someone else's, or overwrite a collaborator's edit, and that
-the attention text took any holder of the tick lock for the watcher.
-Round 3 found that an edit sent again by itself could act on a read a pass
-old.
+Built as planned; open until the PR merges. The review of the plan (rounds
+1 to 5) found that recovery could open a second PR, take over someone
+else's, or overwrite a collaborator's edit, that the attention text took any
+holder of the tick lock for the watcher, and that an edit sent again by
+itself could act on a read a pass old.
+
+The three tests under Evidence pass. With three PRs due and `gh` taking 3 s a
+call, the pass that took 22 s ends within the test's 8 s.
+
+What differs from the plan:
+
+- A push that `git` did not finish in 120 s is recorded as failed, as on
+  `main`, not pushed again. Repeating a push that hangs would go on without
+  anyone being told. A push whose process is gone is pushed again.
+- The step a pass reports is in two parts. A view of one workspace, and what
+  a waiting command prints, leave out the PR and the task, which may be
+  another workspace's.
+- An unanswered merge on a scheduled run is followed by a read of the PR
+  whatever its outcome, so a failure said after GitHub merged it closes the
+  task too.
+
+Found while building: a call was taken for dead when its child wrote its pid
+between two looks at the file. The pid is read once now. The older CI and
+schedule tests showed it.
 
 ## Deferred or Reopen Items
 

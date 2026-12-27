@@ -392,6 +392,19 @@ CREATE TABLE IF NOT EXISTS prs (
   linear_history  TEXT               -- why the repository keeps the base's history linear, read when the PR began to conflict: its author rebases; NULL: merges the base in
 );
 
+-- Calls to GitHub made under the tick lock, each a child process of its own
+-- that a pass may leave running (src/github.ts): a read until the step that
+-- asked has used its answer, a write until its outcome is recorded.
+CREATE TABLE IF NOT EXISTS github_calls (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  key        TEXT NOT NULL UNIQUE,
+  task_id    TEXT,
+  step       TEXT,               -- a write: push | open | body | comment | merge; NULL: a read
+  what       TEXT NOT NULL,      -- in words, for whoever asks what a pass waits on
+  ctx_json   TEXT,               -- a write: what it was for
+  started_at TEXT NOT NULL
+);
+
 -- What Callboard itself published for a task once the developer approved its
 -- PR body: each push of a converged commit, the PR it opened, and each body
 -- it set, one row per attempt. A failed attempt is not tried again until the
@@ -1464,6 +1477,10 @@ function setUp(db: DB): void {
   addColumn(db, 'prs', 'base_oid', 'TEXT');
   // Why a conflicting PR's repository keeps its base's history linear, so its author rebases instead of merging the base in.
   addColumn(db, 'prs', 'linear_history', 'TEXT');
+  // When the poll now under way began (NULL between polls): GitHub may answer it passes later, and its data is as old as this.
+  addColumn(db, 'prs', 'poll_started_at', 'TEXT');
+  // What a failed open or edit read on GitHub before it wrote: a retry compares with it.
+  addColumn(db, 'publishes', 'before_json', 'TEXT');
   // A delegate's status may hold its items until a time (note --until).
   addColumn(db, 'delegate_notes', 'good_until', 'TEXT');
   // Briefings read before reads were counted were read once.

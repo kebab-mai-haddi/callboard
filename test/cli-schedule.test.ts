@@ -479,3 +479,39 @@ test('a head with no checks merges only on a read from after the wait: a check r
   assert.ok(!task(e, id2).closed_at, 'not closed on a merge of someone else\'s branch');
   assert.match(e.cb('attention'), new RegExp(`Callboard does not merge ${id2.replace('.', '\\.')}'s work by itself \\(schedule auto, auto-merge\\): PR #42 is from feat/someone-else on acme/demo, not the run's branch`));
 });
+
+test('a scheduled merge whose answer was lost is read from the PR first: merged, so it is not merged again, and the task closes', (t) => {
+  const e = setup(t);
+  const gh = fakeGh(e);
+  const brief = workspace(e);
+  e.cb('config', 'set', 'pr-poll', '0');
+  e.cb('schedule', 'add', 'auto', '--initiative', 'ops', '--every', 'day', '--after', '06:00', '--brief-file', brief, '--template', 'fakesolo', '--pr', 'auto-merge');
+  toNextDue(e);
+  e.cb('tick');
+  const id = runsOf(e, 'auto')[0]!.task_id!;
+  gh.pr(11, { head: e.git('rev-parse', 'main'), checks: 'passing', headRef: task(e, id).branch });
+  e.cb('pr', '--task', id, '--url', 'https://github.com/acme/demo/pull/11', '--as', 'fake-worker');
+  const report = join(e.dir, 'report.md');
+  writeFileSync(report, 'Ran the routine; PR open.\n');
+  e.cb('done', '--task', id, '--as', 'fake-worker', '--note-file', report);
+  gh.lose('merge');
+  for (let i = 0; i < 4; i++) e.cb('tick');
+  assert.equal(gh.calls().filter((c) => c.startsWith('pr merge')).length, 1);
+  assert.ok(task(e, id).closed_at, 'the poll found it merged');
+  assert.doesNotMatch(e.cb('attention'), /schedule-merge/);
+});
+
+test('a due run whose branch name origin is slow to answer for is queued by the pass that has the answer, once', async (t) => {
+  const e = setup(t);
+  fakeGh(e);
+  const brief = workspace(e);
+  e.cb('schedule', 'add', 'slow', '--initiative', 'ops', '--every', 'day', '--after', '06:00', '--brief-file', brief, '--template', 'fakesolo');
+  toNextDue(e);
+  e.env['CALLBOARD_GITHUB_WAIT_MS'] = '0';
+  e.cb('tick');
+  assert.equal(runsOf(e, 'slow').length, 0, 'neither queued nor recorded as an error');
+  await e.tickUntil('the run', () => runsOf(e, 'slow').length);
+  e.cb('tick');
+  assert.deepEqual(runsOf(e, 'slow').map((r) => r.status), ['queued']);
+  assert.equal(rows(e, "SELECT 1 FROM events WHERE kind = 'error'").length, 0);
+});

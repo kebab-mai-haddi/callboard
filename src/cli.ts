@@ -55,7 +55,8 @@ import { retryPosts } from './briefingpost.ts';
 import { digestHelped, findDigest, listDigests, showDigest, skipDigest } from './digest.ts';
 import { sweepSessionLogs, sweepText } from './sessionlogs.ts';
 import { agentWorkspace, viewOf, cleanupSize, dirs, fmt, holderText, homeTagOf, insideTempRoot, liveTempDirs, passesOf, resourcesText, SESSION_NAME, stuckAction, stuckLine, sweep, TEST_DIR, testTmpRoot, WATCH_INTERVAL, watcherRefusal, watcherWaitLine } from './gate.ts';
-import { type Holder, type Lock, TICK_LOCK, WATCH_LOCK, acquireForPass, acquireWaiting, olderHolder, stuck } from './ticklock.ts';
+import { githubBudget } from './github.ts';
+import { type Holder, type Lock, TICK_LOCK, WATCH_LOCK, acquireForPass, acquireWaiting, olderHolder, progress, stuck } from './ticklock.ts';
 import { diskUsage } from './resources.ts';
 import { moveFirst, testQueueView, testsText, waitingRunTask } from './testqueue.ts';
 import { STOPPED_SETTING, awaitSay, excerpt, say as sayInto, stoppedAfterMinutes } from './speakers.ts';
@@ -822,9 +823,13 @@ function freshenSessions(c: Ctx, say: (s: string) => void = c.out): void {
     return;
   }
   try {
-    ingestSpool(c);
-    reconcileLaunches(c);
-    refreshParticipants(c);
+    githubBudget(c.db, () => {
+      progress('taking in what sessions reported');
+      ingestSpool(c);
+      progress('looking at the sessions');
+      reconcileLaunches(c);
+      refreshParticipants(c);
+    });
   } finally {
     lock.release();
   }
@@ -4801,6 +4806,7 @@ export function main(argv: string[], given: CliIo = {}): void {
       if ('heldBy' in lock) die(`no pass ran. ${notTaken(db, lock.heldBy)}`);
       try {
         tick(c);
+        progress('sending notifications');
         notifyPass(c);
       } finally {
         lock.release();
@@ -4867,6 +4873,7 @@ export function main(argv: string[], given: CliIo = {}): void {
           });
           try {
             tick(c);
+            progress('sending notifications');
             notifyPass(c);
           } finally {
             release();

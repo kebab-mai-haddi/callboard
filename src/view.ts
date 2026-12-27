@@ -18,7 +18,7 @@ import { exchangeRounds, isNotStarted, isTurn, unconvergedReviewerRounds, type P
 import { maxRoundsCommand, roundCapSource, type RoundCap } from './prefs.ts';
 import { notStartedLines, readyItem } from './queue.ts';
 import { type Round, readPosition } from './core/thread.ts';
-import { forceCommand, resourceItems, stuckAction, stuckHolder, stuckLine, viewOf, waitOf, watcherAction, watcherHealth, watcherLine } from './gate.ts';
+import { forceCommand, resourceItems, stuckAction, stuckHolder, stuckLine, viewOf, waitOf, watcherAdvice, watcherHealth, watcherLine } from './gate.ts';
 import { mergeCheck } from './scope.ts';
 import { checkedAgainst, decisionOf, docsStatusLines, isDocsTask, labelOf, openChecks, readersOf, trackedOf } from './docs.ts';
 import { short } from './core/docs.ts';
@@ -182,8 +182,8 @@ export function statusText(c: Ctx, opts: { all?: boolean; client?: string; task?
   const v = viewOf(c.db, opts.client);
   const health = watcherHealth(c.db, v.client);
   const stuck = stuckHolder(c.db);
-  if (stuck) out.push(`! ${stuckLine(stuck)}\n  To ${stuckAction(stuck)}\n`);
-  else if (health.stale) out.push(`! ${watcherLine(health, v)}\n  To ${watcherAction(health)}\n`);
+  if (stuck) out.push(`! ${stuckLine(stuck, v.client === null)}\n  To ${stuckAction(stuck)}\n`);
+  else if (health.stale) out.push(`! ${watcherLine(health, v)}\n  ${watcherAdvice(health)}\n`);
   if (inis.length === 0) out.push('No initiatives tracked.');
   const laned = new Set<string>();
   const initiativeLines = (ini: InitiativeRow) => {
@@ -245,7 +245,9 @@ export function statusText(c: Ctx, opts: { all?: boolean; client?: string; task?
       // What the lead's check before merging can reuse: the recorded check of the head a merge would take.
       const open = pr && pr.state !== 'MERGED' && pr.state !== 'CLOSED' ? { number: pr.number, repo: pr.repo, head: pr.head_oid, base: pr.base_oid, baseRef: pr.base_ref, polledAt: pr.polled_at, ci: ciJobs(pr) } : null;
       const checked = snap.solo || pr?.state === 'MERGED' || pr?.state === 'CLOSED' ? null : mergeCheck(t.repo, t.branch, t.base, open);
-      if (checked) out.push(`    Check   ${checked}`);
+      // Its reads may be older than the poll interval while GitHub is slow.
+      const later = open && pr!.poll_started_at ? `; GitHub has not answered the newer read begun at ${pr!.poll_started_at} yet` : '';
+      if (checked) out.push(`    Check   ${checked}${later}`);
       const parked = parkLine(c, t, clock);
       if (parked) {
         out.push(`    Parked  ${parked}`);
