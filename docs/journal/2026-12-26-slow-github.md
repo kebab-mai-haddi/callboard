@@ -164,9 +164,16 @@ Considered and rejected:
   is gone or was ended at its limit, a non-zero exit (GitHub may have taken
   the write before the connection failed), or a create that printed no URL.
   An unclear write is compared with GitHub before anything else is done.
-- For that comparison, a create and an edit first read what is there, and
-  the row keeps it: the highest PR number from this branch in any state, or
-  the PR's title and body.
+- What a create or an edit depends on is read in the same child as the
+  write, just before it, never in an earlier pass. The child is a small
+  script that reads, writes what it read into the call's directory, checks
+  it, and only then runs `gh pr create` or `gh pr edit`. So however slow
+  GitHub is, no pass interval falls between the check and the write. GitHub
+  offers no edit conditioned on the text it replaces, so the time of the
+  write's own request remains, as on `main`.
+- The create's child reads the branch's head, which must be the converged
+  commit, and the highest PR number from this branch in any state. The
+  edit's reads the PR's title and body.
 
 **Opening.** An unclear create lists the PRs from this branch into this base
 in every state, and looks at those numbered above the recorded one. A PR is
@@ -196,22 +203,26 @@ the edit:
 
 - Both are the approved text: done.
 - Each is the approved text or the earlier one: the edit did not arrive, or
-  not whole. After a non-zero exit it is a failure, as today. After an
-  unknown outcome it is sent again, if the PR is still open and that
-  approval is still the latest.
+  not whole. It is recorded as failed and shown as `[publish]`, whether `gh`
+  said why or the outcome is unknown. It is never sent again by itself: the
+  text just read may be a pass old, and someone may have edited it since.
+  `callboard pr retry` sends it in a new child, which reads the PR afresh
+  and writes only if the title and body are still the approved text or the
+  earlier one. If not, it writes nothing, and the next case applies.
 - Either is something else: someone edited the PR meanwhile, and nothing is
   written. The approval is recorded as the PR's (`body_question`) with
   GitHub's body, so `[pr-body-edited]` offers `pr restore` and `pr keep`. If
   only the title differs, it is left alone and logged. If a newer approval
   waits, its edit is recorded as failed, naming the change, and goes only
-  when the developer retries it.
+  when the developer retries it, and only over the text that failure showed.
 
 **The others.**
 
 - *push*: Callboard reads the branch's head on GitHub. At the converged
   commit, it is done. Otherwise a failure is a failure, as today, and an
-  unknown outcome is pushed again, never forced, so git refuses if the
-  branch has other commits.
+  unknown outcome is pushed again by itself. That is safe on an old read,
+  unlike an edit: it is never forced, so git itself refuses to replace
+  commits the converged one does not contain.
 - *comment*: a failed attempt, as today: found by its marker at the next
   try, after the back-off. If someone deleted the comment in between, it is
   posted again, as today.
@@ -221,12 +232,6 @@ the edit:
 
 This also closes a gap on `main`: a watcher that dies between
 `gh pr create` and its record tries to create the PR again.
-
-The branch's head is read just before `pr create`. With slow replies that
-answer can be as old as the reply took plus one pass interval. If someone
-moves the branch in that window, the PR opens on their commit, as it can
-today in a shorter one, and the next poll shows a head that is not the
-converged commit.
 
 ### Telling slow from stuck
 
@@ -290,6 +295,11 @@ Failing first, in `test/cli-slow-github.test.ts` unless named:
    with a collaborator's edit in between, that edit stays, and
    `[pr-body-edited]` offers keep and restore, also with a newer approval
    waiting.
+   An edit never reaches GitHub and its wrapper dies. The recovery read
+   returns the old text late, and a collaborator edits the PR before the
+   next tick takes that answer in: no edit goes out by itself, and a `pr
+   retry` then writes nothing over the collaborator's text. Without a
+   collaborator's edit, the retry sets the approved text once.
 6. Q6 approved while Q5's create is in flight; the task closed meanwhile.
 7. An unanswered visibility publishes nothing, records nothing, and leaves
    the follow-ups as they were.
@@ -305,6 +315,8 @@ touches the engine and the schema, so it needs the full check.
 Open: the plan is in review. Round 1 found that recovery could open a second
 PR, take over someone else's, or overwrite a collaborator's edit, and that
 the attention text took any holder of the tick lock for the watcher.
+Round 3 found that an edit sent again by itself could act on a read a pass
+old.
 
 ## Deferred or Reopen Items
 
