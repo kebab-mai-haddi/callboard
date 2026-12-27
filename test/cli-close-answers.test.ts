@@ -70,6 +70,49 @@ test('"close it" overtaken by a newer submission closes nothing: it is listed wi
   assert.equal(item(e, 'close-waits'), '');
 });
 
+test('"close it" closes nothing while the branch has commits nobody submitted, at the answer or on a later pass, and says so', (t) => {
+  const e = setup(t);
+  const { task, s } = emptyConverged(e);
+  assert.equal(e.cbAt(s.worktree, 'ask', '--task', task, 'Keep the artifact?', '--as', 'fake-author').status, 0);
+  e.cb('tick');
+  e.cb('answer', 'Q1', 'close it');
+  s.commit('draft.md', 'draft\n');
+  e.cb('answer', 'Q2', 'yes');
+  for (let i = 0; i < 2; i++) e.cb('tick');
+  assert.ok(open(e, task), 'the commit came after the answer');
+  assert.match(item(e, 'close-waits'), /You answered Q1 "close it", but feat\/demo has commits beyond main now, not submitted for review, so Callboard did not close demo\.1\..*callboard close demo\.1/);
+  // Dropped again, the answer fits the branch once more.
+  e.git('-C', s.worktree, 'reset', '-q', '--hard', 'main');
+  e.cb('tick');
+  assert.ok(!open(e, task));
+});
+
+test('"close it" answered when the branch already has an unsubmitted commit leaves the task open', (t) => {
+  const e = setup(t);
+  const { task, s } = emptyConverged(e);
+  s.commit('draft.md', 'draft\n');
+  assert.match(e.cb('answer', 'Q1', 'close it'), /Q1 answered\. demo\.1 is not closed: feat\/demo has commits beyond main now, not submitted for review/);
+  e.cb('tick');
+  assert.ok(open(e, task));
+  assert.deepEqual(rows(e, "SELECT id FROM handoffs WHERE kind = 'answer'"), []);
+});
+
+for (const status of ['pending', 'uncertain']) {
+  test(`a "close it" an older Callboard queued for the author, ${status}, is cancelled and never sent`, (t) => {
+    const e = setup(t);
+    const { task, s } = emptyConverged(e);
+    assert.equal(e.cbAt(s.worktree, 'ask', '--task', task, 'Keep the artifact?', '--as', 'fake-author').status, 0);
+    e.cb('tick');
+    e.cb('answer', 'Q1', 'close it');
+    sql(e, `INSERT INTO handoffs (task_id, trigger_key, kind, to_participant, branch, base_round, prompt, status, created_at)
+      VALUES (?, 'answer:Q1', 'answer', ?, 'feat/demo', 1, 'Their words: close it', ?, '2026-12-01T10:00:00.000Z')`, task, `${task}.author`, status);
+    e.cb('tick');
+    const [h] = rows<{ status: string; hold_reason: string }>(e, "SELECT status, hold_reason FROM handoffs WHERE trigger_key = 'answer:Q1'");
+    assert.equal(h!.status, 'cancelled', h!.hold_reason);
+    assert.match(h!.hold_reason, /^superseded: "close it" is Callboard's to carry out/);
+  });
+}
+
 test('a task closed by "close it" and reopened stays open, and its author is not sent the old answer', (t) => {
   const e = setup(t);
   const { task } = emptyConverged(e);

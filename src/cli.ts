@@ -3959,6 +3959,11 @@ export function main(argv: string[], given: CliIo = {}): void {
           const t = q.task(db, questionTask(qn))!;
           try {
             freshenSessions(c);
+            const fits = answeredClose(c, t);
+            if (fits && 'overtaken' in fits) {
+              say(`Q${id} answered. ${t.id} is not closed: ${fits.overtaken}. callboard attention says what you can do.`);
+              return;
+            }
             const r = closeTask(c, t, { reason: answeredCloseReason(t) });
             for (const l of r.lines) say(l);
             if (!r.refused.length) return;

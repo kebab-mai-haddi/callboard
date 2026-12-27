@@ -2406,7 +2406,8 @@ this order:
    `[close-waits]` says what the close waits on, except while sessions are
    only finishing a turn, for up to `park-timeout`. If the author submits
    again first, the answer closes nothing, and `[close-waits]` says so until
-   that review converges. A reopen ends the answer too. The decision stands for one converged review round
+   that review converges. The same holds while the branch has commits beyond
+   its base that nobody submitted. A reopen ends the answer too. The decision stands for one converged review round
    (`questions.round`): a newer submission, a later convergence (a revision
    sent back and reviewed again at the same commit gets a fresh decision),
    commits on the branch, or a PR withdraws it, and an answer to it is

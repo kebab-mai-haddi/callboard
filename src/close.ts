@@ -21,6 +21,7 @@ import { fmt } from './gate.ts';
 import { removeTracked } from './docs.ts';
 import { briefingFile } from './paths.ts';
 import { isScratchPath } from './lanes.ts';
+import { branchHasCommits } from './followup.ts';
 import { releaseCommand } from './delegate.ts';
 import { ADVISOR_LIFECYCLE, briefingsOnClose } from './advisor.ts';
 import { WRITER_LIFECYCLE } from './writer.ts';
@@ -224,19 +225,22 @@ export const answeredCloseReason = (t: TaskRow): string => `no PR: ${t.branch} h
  * closed then, or null. `waits`: what the close waits on; `ready`: its live
  * sessions that wait for nothing by the checks that do not sleep; `soon`:
  * nothing is needed from the developer yet, since only sessions finishing
- * their turn hold it, for no longer than a park gives them. `overtaken`: the
- * author submitted again first, so the answer closes nothing, and what the
- * review comes to is put to the developer. A reopen since the answer, a later
+ * their turn hold it, for no longer than a park gives them. `overtaken`: why
+ * the answer closes nothing for now, because the author has gone on: it
+ * submitted again (`review`), and what that review comes to is put to the
+ * developer, or it committed and has not submitted. A reopen since the answer, a later
  * convergence, commits, or a PR ends it.
  */
-export function answeredClose(c: Ctx, task: TaskRow, given?: TaskSnapshot): { qn: QuestionRow } & ({ overtaken: string } | { waits: CloseWait[]; ready: ParticipantRow[]; soon: boolean }) | null {
+export function answeredClose(c: Ctx, task: TaskRow, given?: TaskSnapshot): { qn: QuestionRow } & ({ overtaken: string; review: boolean } | { waits: CloseWait[]; ready: ParticipantRow[]; soon: boolean }) | null {
   if (task.closed_at || q.initiative(c.db, task.initiative_id)?.lifecycle !== 'active') return null;
   const qn = one<QuestionRow>(c.db, "SELECT * FROM questions WHERE task_id = ? AND kind = 'no-pr' ORDER BY id DESC LIMIT 1", task.id);
   if (qn?.status !== 'answered' || qn.answered_via !== 'callboard' || !closesWithNoPr(qn.answer ?? '')) return null;
   if (one(c.db, "SELECT 1 FROM events WHERE task_id = ? AND kind = 'reopen' AND at >= ?", task.id, qn.answered_at!)) return null;
   const snap = given ?? taskSnapshot(c, task);
   const stale = noPrStale(c.db, task, qn, snap.converged);
-  if (stale) return snap.converged || q.pr(c.db, task.id) ? null : { qn, overtaken: stale };
+  if (stale) return snap.converged || q.pr(c.db, task.id) ? null : { qn, overtaken: stale, review: true };
+  // The converged commit is empty, but the branch may have moved since: closing would drop work nobody has seen.
+  if (branchHasCommits(task.repo, task.base, task.branch)) return { qn, overtaken: `${task.branch} has commits beyond ${task.base} now, not submitted for review`, review: false };
   const questions = questionWaits(c.db, endingBehindQuestion(c.db, task.id, snap)?.questions ?? []);
   const busy = notReadyToExit(c, task, false);
   const waits = [...questions, ...busy.map(({ l, why }) => ({

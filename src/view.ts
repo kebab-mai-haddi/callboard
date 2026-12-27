@@ -809,7 +809,9 @@ function closeWaitsItem(c: Ctx, t: TaskRow & { ini_name: string }, a: NonNullabl
   if ('overtaken' in a) {
     return {
       ...base, text: `${said} ${a.overtaken}, so Callboard did not close ${t.id}.`,
-      action: `nothing, to let that review go on: what comes next is put to you once it converges; or close it now: callboard close ${t.id} --abandon --reason "<text>"`,
+      action: a.review
+        ? `nothing, to let that review go on: what comes next is put to you once it converges; or close it now: callboard close ${t.id} --abandon --reason "<text>"`
+        : `look at them: git -C ${t.repo} log ${t.base}..${t.branch}; to have them reviewed, tell the author to submit; or close it all the same: callboard close ${t.id}`,
     };
   }
   if (a.soon) return null;

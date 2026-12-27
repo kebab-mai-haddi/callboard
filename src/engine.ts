@@ -1535,8 +1535,17 @@ export function ensureAnswerHandoffs(c: Ctx, task: TaskRow, rounds: Round[]): vo
     "SELECT id, raised_by, text, answer, kind, approved_doc FROM questions WHERE task_id = ? AND status = 'answered' AND answered_via = 'callboard'", task.id);
   for (const qn of answered) {
     // "close it" is Callboard's to carry out (closeAnswered), never the author's work.
-    if (qn.kind === 'no-pr' && closesWithNoPr(qn.answer)) continue;
     const key = `answer:Q${qn.id}`;
+    if (qn.kind === 'no-pr' && closesWithNoPr(qn.answer)) {
+      // One an older Callboard queued is cancelled before deliverPending can send it.
+      const old = one<{ id: number; to_participant: string }>(c.db, "SELECT id, to_participant FROM handoffs WHERE task_id = ? AND trigger_key = ? AND status IN ('pending', 'uncertain')", task.id, key);
+      if (old) {
+        const why = 'superseded: "close it" is Callboard\'s to carry out, not work for the author';
+        run(c.db, "UPDATE handoffs SET status = 'cancelled', hold_reason = ? WHERE id = ?", why, old.id);
+        logEvent(c.db, 'handoff-cancelled', `H${old.id} answer: ${why}`, { task: task.id, participant: old.to_participant });
+      }
+      continue;
+    }
     if (one(c.db, 'SELECT 1 FROM handoffs WHERE task_id = ? AND trigger_key = ?', task.id, key)) continue;
     const target = qn.raised_by ? q.participant(c.db, qn.raised_by) : undefined;
     if (!target) continue; // External asker: the developer replies in that terminal.

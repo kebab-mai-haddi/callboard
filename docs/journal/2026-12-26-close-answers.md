@@ -45,6 +45,11 @@ Each report was reproduced on `255f9c7` by a test that failed there.
   the rule `[close-left]` follows.
 - **A newer submission wins over "close it".** The answer was about one
   converged round, as before. The item says that nothing was closed.
+- **Unsubmitted commits hold the close.** The converged commit stays empty
+  when the author commits without submitting, so the branch's tip is read
+  too, at the answer and on each pass (review round 1).
+- **An old queued answer is cancelled on upgrade.** An earlier Callboard may
+  have left "close it" pending for a busy author (review round 1).
 - **No command withdraws a question.** That is the developer's decision, and
   is proposed as an idea.
 - **`[merged]` is the developer's while a question is open**, since only they
