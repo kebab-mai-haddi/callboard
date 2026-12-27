@@ -22,9 +22,11 @@ Written before the implementation, after the reproduction.
 - With every `gh` call slower than the budget, a pass spends at most 3 s
   waiting for GitHub, however many PRs are due. Refuted by a pass whose
   waits add up to more.
-- A PR is created once for one approval, whether the watcher dies before,
-  during, or after `gh pr create`. Refuted by a second `pr create` that
-  GitHub accepts.
+- `gh pr create` runs at most once for one approval unless the developer
+  asks for a retry, whether the watcher or the call dies before, during, or
+  after it. Refuted by a second `pr create` nobody asked for.
+- Recovery never overwrites text on GitHub that Callboard did not put or read
+  there before its write. Refuted by an edit made in between that is lost.
 - No poll's data carries a time later than the poll's first call. Refuted by
   a `polled_at` after it.
 
@@ -108,7 +110,7 @@ under the tick lock has the same budget; below, "pass" covers it too.
   stores its result.
 - **Limits.** A read may take 60 s and a write 120 s. A pass that finds one
   older ends its process group, once `/proc` shows the pid is that call's,
-  and treats it as failed (a read) or unknown (a write).
+  and treats it as failed (a read) or as of unknown outcome (a write).
 
 With a fast GitHub everything still finishes in one pass, so what the
 developer sees does not change.
@@ -157,19 +159,65 @@ Considered and rejected:
   for, not by what the task wants now. So a PR opened for Q5 is recorded
   with Q5's body even when Q6 was approved meanwhile, and a task closed
   meanwhile still gets its PR recorded.
-- A write whose process is gone, or was ended at its limit, with no exit
-  status on file, has an unknown outcome. It is never simply repeated:
-  - *push*: pushed again. It is never forced, so it is a no-op when the
-    first one arrived.
-  - *open*: Callboard asks GitHub for an open PR from this branch into this
-    base. If there is one on the converged commit, it records that PR and
-    then sets the approved title and body on it. If there is none, it
-    creates the PR. Should the list lag behind, GitHub itself refuses a
-    second open PR for the same branch and base, and `[publish]` shows that.
-  - *body*: set again, to the same text.
-  - *comment*: found by its marker, as today.
-  - *merge*: the PR is polled first, and merged only if it is still open, on
-    the same head (`--match-head-commit`).
+- An outcome is known only when the call exited 0 and gave what was asked
+  (for a create, a PR URL). Every other end is **unclear**: a process that
+  is gone or was ended at its limit, a non-zero exit (GitHub may have taken
+  the write before the connection failed), or a create that printed no URL.
+  An unclear write is compared with GitHub before anything else is done.
+- For that comparison, a create and an edit first read what is there, and
+  the row keeps it: the highest PR number from this branch in any state, or
+  the PR's title and body.
+
+**Opening.** An unclear create lists the PRs from this branch into this base
+in every state, and looks at those numbered above the recorded one. A PR is
+Callboard's own when all of these hold: its head is in origin's repository
+and at the converged commit, its author is the `gh` login, and its title and
+body are the approved ones (`sameBody`).
+
+- Exactly one, and it is Callboard's own: recorded, whatever its state. One
+  closed meanwhile shows as `[pr-closed]`, and no other is opened.
+- Any other new PR: nothing is recorded and nothing on it is changed.
+  `[publish]` names the PRs and gives `callboard pr --task <task> --url
+  <url>` to record the right one. Recording compares its body with the
+  approved one and shows a difference as `[pr-body-edited]`.
+- None: `[publish]` shows what `gh` said, or that the outcome is unknown.
+  The create is not repeated by itself, since the list may lag. `callboard
+  pr retry` makes the comparison again, against the first attempt's recorded
+  number, and creates only if there is still none.
+
+The approved text gets no marker, since the PR carries exactly what the
+developer approved. A PR the developer opens by hand in that window, with
+the same account, commit, title, and body, passes as Callboard's own; it is
+the PR they approved, and recording it changes nothing on it.
+
+**Editing the title and body.** An unclear edit reads the PR back and
+compares each of the two with the approved text and the text recorded before
+the edit:
+
+- Both are the approved text: done.
+- Each is the approved text or the earlier one: the edit did not arrive, or
+  not whole. After a non-zero exit it is a failure, as today. After an
+  unknown outcome it is sent again, if the PR is still open and that
+  approval is still the latest.
+- Either is something else: someone edited the PR meanwhile, and nothing is
+  written. The approval is recorded as the PR's (`body_question`) with
+  GitHub's body, so `[pr-body-edited]` offers `pr restore` and `pr keep`. If
+  only the title differs, it is left alone and logged. If a newer approval
+  waits, its edit is recorded as failed, naming the change, and goes only
+  when the developer retries it.
+
+**The others.**
+
+- *push*: Callboard reads the branch's head on GitHub. At the converged
+  commit, it is done. Otherwise a failure is a failure, as today, and an
+  unknown outcome is pushed again, never forced, so git refuses if the
+  branch has other commits.
+- *comment*: a failed attempt, as today: found by its marker at the next
+  try, after the back-off. If someone deleted the comment in between, it is
+  posted again, as today.
+- *merge*: the PR is polled first. If it is still open on the same head, a
+  failure holds the run, as today, and an unknown outcome is tried again
+  with `--match-head-commit`.
 
 This also closes a gap on `main`: a watcher that dies between
 `gh pr create` and its record tries to create the PR again.
@@ -191,17 +239,25 @@ starts, and each time a wait for GitHub starts.
   (`STUCK_AFTER_MS`, unchanged). **Stuck**: it did not. A holder that
   reports no steps (`callboard say`, an older Callboard) is judged by how
   long it has held the lock, as today.
-- `[watcher]`, no pass finished for 30 s and three intervals, now has three
-  readings:
-  - The tick lock's holder is moving: "The watcher is running, but its pass
-    has taken 1m 10s so far. It is polling PR #12, for 4s. Deliveries,
-    questions, and hook events wait until the pass ends." The action is to
-    wait; it suggests neither a second watcher nor a kill.
-  - A live process holds the watcher lock but no pass runs: it names the
-    process and says it has started no pass since the last one. It does not
-    suggest starting another watcher.
-  - Nobody holds either lock: as today, "The watcher is not running", with
-    the command to start one.
+- Who the watcher is and who holds the tick lock are two questions, answered
+  by the two locks: `watch.lock` names the watcher, `tick.lock` the process
+  that works now, and for what. That may be `callboard tick`, `park`, or a
+  refresh before `close`, with or without a watcher. No text calls the
+  tick lock's holder the watcher unless the same process holds both.
+- `[watcher]`, no pass finished for 30 s and three intervals, reads:
+
+  | Watcher | Tick lock | Text | Action |
+  | --- | --- | --- | --- |
+  | runs | its own, moving | "The watcher (process 41) is running, but its pass has taken 1m 10s so far. It is polling PR #12, for 4s." | wait |
+  | runs | another's, moving | "The watcher (process 41) waits for callboard process 52 (callboard tick), which has worked for 1m 10s. It is polling PR #12, for 4s." | wait |
+  | runs | free | "The watcher (process 41) is running, but has finished no pass since 16:57." | look at its terminal |
+  | none | moving | "The watcher is not running. Callboard process 52 (callboard tick) is working now; no pass follows it until a watcher runs." | start a watcher, which waits for the lock |
+  | none | free | as today | start a watcher |
+
+  Each says that deliveries, questions, and hook events wait. Only the rows
+  with no watcher suggest starting one, and none suggests a kill.
+- A stuck holder raises `[lock]` instead, as today. When no watcher runs
+  either, `[lock]` says so too, since freeing the lock would not be enough.
 - `[lock]` is raised only for a stuck holder. It adds the last step and how
   long ago that began, and keeps `kill <pid>`.
 - The same reading serves `status`, `resources`, the console's status bar
@@ -214,14 +270,26 @@ Failing first, in `test/cli-slow-github.test.ts` unless named:
 
 1. A review handoff is made while three PRs are due and `gh` is slow
    (written; fails on `main`).
-2. `[watcher]` for a slow pass (written; fails on `main`), for a watcher with no pass
-   running, and for no watcher.
+2. `[watcher]` for a slow pass (written; fails on `main`), and each other row
+   of the table: a moving `callboard tick` with a watcher waiting for it and
+   with none, a watcher with no pass running, and neither.
 3. No `[lock]` and no kill for a pass that moves (written; fails on `main`); `[lock]`
-   with a kill for one whose step has not changed for 2 minutes.
+   with a kill for one whose step has not changed for 2 minutes, with and
+   without a watcher.
 4. A poll answered passes later stores its start as `polled_at`; one
    overtaken by a push or a body edit is dropped and read again.
-5. A slow `pr create` spans passes, and a watcher killed before, during, and
-   after it: one PR, one `done` row. The same for a push.
+5. A slow `pr create` spans passes, and the watcher is killed before, during,
+   and after it: one PR, one `done` row. The same for a push.
+   Then the create's answer is lost after GitHub took it, by a killed
+   wrapper, by a non-zero exit, and by output with no URL: the PR is
+   recorded, also when someone closed it before the recovery. With an
+   unrelated PR from the same branch, base, and commit, or with no PR listed,
+   `[publish]` asks, no second create runs, and the unrelated PR's title and
+   body are untouched.
+   An edit's answer is lost after GitHub took it: done, with no second edit;
+   with a collaborator's edit in between, that edit stays, and
+   `[pr-body-edited]` offers keep and restore, also with a newer approval
+   waiting.
 6. Q6 approved while Q5's create is in flight; the task closed meanwhile.
 7. An unanswered visibility publishes nothing, records nothing, and leaves
    the follow-ups as they were.
@@ -234,7 +302,9 @@ touches the engine and the schema, so it needs the full check.
 
 ## Outcome
 
-Open: the plan awaits review.
+Open: the plan is in review. Round 1 found that recovery could open a second
+PR, take over someone else's, or overwrite a collaborator's edit, and that
+the attention text took any holder of the tick lock for the watcher.
 
 ## Deferred or Reopen Items
 
@@ -247,3 +317,4 @@ Open: the plan awaits review.
   reproduced before the design.
 - `superpowers:test-driven-development`: the failing tests.
 - `engineering-journal`: this entry.
+- `review-exchange` and `superpowers:receiving-code-review`: the review.
