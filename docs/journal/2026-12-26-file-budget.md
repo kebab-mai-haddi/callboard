@@ -1,7 +1,8 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-26
-updated: 2026-12-26
+updated: 2026-12-27
+prs: [179]
 ---
 
 # End a test file that outlives a generous budget
@@ -81,15 +82,26 @@ the shutdown of #168; nothing the file started is left behind.
 
 ## Outcome
 
-Open: in review.
+[PR #179](https://github.com/thinkingfish/callboard/pull/179) merges the
+change from `runner-budget`. The runner ends a test file that runs past its
+budget, with the processes it still runs, names both, and fails the run.
+
+- **Review.** Converged at round 3 on de96975, after the two fixes from
+  round 1.
+- **Check (measured).** `npm run check` passed on a clean tree of de96975 in
+  11m 26s, recorded by `callboard check`: 1,274 unit and CLI tests and 168
+  end-to-end tests.
 
 ## Deferred or Reopen Items
 
 - A child that holds the output of a file that started and exited between two
   looks (5 s apart) is not seen under the file, and still holds the run.
-  Proposed to the developer as an idea.
+  Proposed to the developer as idea I358.
 
 ## Appendix: Skills Invoked
 
+The effort resumed in a new session before the close, so this list may be
+incomplete.
+
 - `superpowers:test-driven-development`: the failing tests came first.
-- `engineering-journal`: this entry.
+- `engineering-journal`: this entry and its close.
