@@ -98,11 +98,13 @@ text. Change it here, not in a harness-specific copy.
   the next local midnight, to find tests that fail when a run crosses it: a
   sweep of the whole suite with it passes. That clock can be a day ahead of
   the real one, so a test that gives Callboard a time, or a file's
-  modification time, takes it from `clockNow(e)`. No test reaches the
-  network (`test/offline.ts`): git speaks only to repositories on this
-  machine, and programs that read the proxy variables are refused at once.
-  A test that needs another git protocol sets `GIT_ALLOW_PROTOCOL` in the
-  environment it uses. Where sockets are refused (`listen` fails with EPERM,
+  modification time, takes it from `clockNow(e)`. Tests default to local Git
+  repositories and a refusing proxy for tools that honor proxy variables,
+  with localhost exempt (`test/offline.ts`). A test that needs another Git
+  protocol sets `GIT_ALLOW_PROTOCOL` in the environment of that command.
+  For HTTP or HTTPS, also add the required host to `no_proxy` and
+  `NO_PROXY` there or the proxy still refuses the connection.
+  Where sockets are refused (`listen` fails with EPERM,
   as in Codex's sandbox), a run leaves out the end-to-end files and each
   test marked as needing one, names them, and says it passed in part
   (`test/sockets.ts`). A unit or CLI test that serves the console, starts a
