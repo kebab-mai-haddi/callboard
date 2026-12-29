@@ -4425,26 +4425,91 @@ puts the run's files in a new `cb-run-*` directory under
 directory, or any tmux session or server of a home the run made, is
 left, and finally removes the run's directory.
 
-**Ending one test file.** On Linux the runner samples `/proc` to track
-each file and its descendants. A child seen under the file can keep its
-output open after the file process exits. The watch still counts that
-child while it remains in the run's process group. A detached process
-that loses its parent and leaves the group can escape the watch.
+**Ending one test file.** On Linux, `watchBudgets` runs two checks
+each time it polls `/proc`. It sets the polling interval to at most
+5 seconds, though a poll can run late.
+
+- The **budget watch** ends a file that runs too long. The tier fails
+  even if the file exits 0 in response to SIGTERM.
+- The **output watch** ends processes that keep a file's output open
+  after the file exits. That alone changes neither the file's result
+  nor the tier's (`callboard@62651661e3:test/run.ts:289`, `test/run.ts:645`).
+
+The budget watch follows the file's process and its descendants. After
+the file exits, a child the watch has seen still counts against the
+budget while it stays in the run's process group. A detached child
+that leaves the group and loses its link to the tracked process tree
+escapes this watch (`callboard@62651661e3:test/file-budget.ts:89`,
+`test/file-budget.ts:128`).
 
 Each file gets the greater of ten times its last recorded passing
 duration and the configured minimum (20 minutes by default). A file
 with no recorded time gets the minimum. The runner excludes time spent
-waiting at the CPU gate and counts at most two sampling intervals
-for any gap between observations. The budget therefore sets no wall-clock deadline
-(`callboard@00d4a334ac:test/file-budget.ts:24`, `test/file-budget.ts:42`,
-`test/file-budget.ts:128`, `test/cpugate.ts:216`, `test/run.ts:240`,
-`test/file-budget.test.ts:37`).
+waiting at the CPU gate and counts at most two polling intervals
+for any gap between observations. The budget therefore sets no wall-clock
+deadline. At the limit, `endFile` sends SIGTERM to the processes tracked
+for that file. It waits up to 15 seconds for the file's own process
+to exit. If it exits in time or has already exited, the runner gives
+the remaining processes up to 5 more seconds. If either wait times
+out, the runner sends SIGKILL to all remaining targets. Other files run on
+(`callboard@62651661e3:test/file-budget.ts:24`, `test/file-budget.ts:133`,
+`test/run.ts:290`, `test/run.ts:226`, `test/run.ts:198`,
+`test/runner-budget.test.ts:25`, `test/runner-budget.test.ts:37`).
 
-At the limit the runner sends SIGTERM to the processes it tracks for
-that file, escalating to SIGKILL if needed. Other files run on. The
-affected tier fails even if the file exits cleanly
-(`callboard@00d4a334ac:test/run.ts:188`, `test/run.ts:213`,
-`test/run.ts:589`, `test/runner-budget.test.ts:25`).
+The output watch can find a detached child that escaped the budget
+watch if it still holds the file's stdout or stderr. `node:test` waits
+for the file's output to close as well as for its process to exit.
+A child that keeps either stream open can hold up the tier and keep
+the run's place in the queue. At startup, `test/output-preload.ts`
+records the file's stdout and stderr sockets. While the file runs,
+`outputWatch` leaves their holders alone. Once it observes the file's
+exit, it gives them until the next poll to exit on their own
+(`callboard@62651661e3:test/output-preload.ts:13`, `test/left-output.ts:1`,
+`test/left-output.ts:71`).
+
+The watch then checks open descriptors in `/proc` for either socket,
+regardless of parent or process group. Unrelated processes do not match.
+`endLeft` targets each holder and its descendants, even those holding
+neither socket. It sends SIGTERM once and allows 5 seconds for them
+to exit. During that wait it looks for new holders, such as a process
+that a holder starts as it exits. These new targets get no SIGTERM
+from this cleanup. When the grace period expires, `endLeft` sends
+SIGKILL to every original or new target still running.
+Once the streams close, the run can finish and release its queue place
+(`callboard@62651661e3:test/left-output.ts:33`, `test/run.ts:198`,
+`test/run.ts:234`, `test/run.ts:259`, `test/run.ts:275`,
+`test/runner-left-output.test.ts:33`, `test/runner-left-output.test.ts:45`,
+`test/runner-left-output.test.ts:80`).
+
+When the test process running the tier exits, the runner stops polling
+and waits only for cleanup already underway. Unit and CLI files share
+that process. The table assumes the file has exited, no budget overrun
+has occurred yet, and the child is outside any other holder's process tree
+(`callboard@62651661e3:test/run.ts:308`, `test/run.ts:579`, `test/run.ts:641`).
+
+| Child still running after the file exits | What the watches do | Effect on the tier |
+|---|---|---|
+| Holds stdout or stderr, detached or not | The output watch ends the holder and its descendants if the socket stays open until the check | None unless the budget watch also detects an overrun |
+| Previously tracked, still in the run's process group, holds neither stream | The budget watch ends it if the file reaches its limit before polling stops. Otherwise it runs on | Fails only on overrun |
+| Still in the group, holds neither stream, lost its link to the file between polls before the budget watch ever saw it | Neither watch ends it. It runs on | None |
+| Holds neither stream, has left the group and has no tracked ancestor | Neither watch ends it. It runs on | None |
+
+While the file still runs, a detached child whose parent chain leads
+back to the file is still a descendant. At the budget limit the runner
+ends both and the tier fails. Separately, a test's own cleanup can
+stop its Callboard home's tmux server
+(`callboard@62651661e3:test/file-budget.ts:89`, `test/file-budget.ts:128`,
+`test/runner-left-output.test.ts:68`, `test/helpers.ts:372`).
+
+Full and quick summaries list budget overruns separately from output
+cleanup. For each file that needed output cleanup, they name the
+commands that held its output open. The runner skips recording that
+file's duration because it includes the wait for output to close.
+Recorded durations help set later budgets and determine the default
+order of unit and CLI files
+(`callboard@62651661e3:test/run.ts:581`, `test/run.ts:589`, `test/run.ts:637`,
+`test/run.ts:670`, `test/run.ts:684`, `test/run.ts:717`,
+`test/runner-left-output.test.ts:61`).
 
 **Stopping the whole run.** On SIGINT or SIGTERM the runner forwards
 the signal to the active test process group and ignores repeats.
